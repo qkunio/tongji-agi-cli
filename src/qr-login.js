@@ -208,9 +208,12 @@ export async function qrLogin({
       );
     } catch (error) {
       if (signal?.aborted) throw new Error('已取消扫码登录');
-      if (error.name === 'TimeoutError' && Date.now() < until) {
-        console.error('等待扫码超时，正在刷新二维码...');
-        continue;
+      if (error.name === 'TimeoutError') {
+        if (Date.now() < until) {
+          console.error('等待扫码超时，正在刷新二维码...');
+          continue;
+        }
+        break;
       }
       throw new Error('轮询扫码状态失败，请检查网络后重试');
     }
