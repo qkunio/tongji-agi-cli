@@ -1,0 +1,136 @@
+# tongji-agi-cli
+
+将同济大学人工智能服务平台（`agi.tongji.edu.cn`）的生成工作流封装为独立命令行工具。统一入口直接读取当前账号可见的工作流及其参数 schema，支持图片、视频、音乐、3D 模型及服务端后续新增类别，无需为每种类别单独硬编码命令。
+
+这是基于平台前端与实际请求实现的非官方客户端，使用你自己的平台账号权限与额度。
+
+## 安装
+
+需要 **Node.js 22** 或更新版本；浏览器登录需要 Google Chrome（也支持 `--browser msedge` 或 `--browser chromium`），无图形界面环境可使用 `--token-stdin` 或环境变量注入 Token。
+
+```sh
+git clone https://github.com/qkunio/tongji-agi-cli.git
+cd tongji-agi-cli
+npm install
+npm link
+tongji-agi --help
+```
+
+全局链接后同时提供 `tongji-agi` 和兼容别名 `tongjiagi`；不全局安装也可直接运行 `./bin/tongji-agi.js` 或 `node bin/tongji-agi.js`。
+
+## 登录与凭证
+
+```sh
+# 独立浏览器登录（推荐，支持同济统一身份认证）
+tongji-agi login
+tongji-agi auth status
+
+# 无头/远程服务器通过 stdin 导入已有平台 Bearer Token（避免在命令行参数暴露）
+printf '%s' "$TOKEN" | tongji-agi login --token-stdin
+
+# 移除本机凭证
+tongji-agi logout
+```
+
+- `login` 打开独立临时浏览器窗口完成同济统一身份认证，CLI 自动捕获同域平台 Bearer Token、经 `/auth/me` 校验后保存并关闭浏览器；不读取或保存统一身份认证密码，不复用日常浏览器配置。
+- 默认凭证路径为 `~/.config/tongjiagi/session.json`（目录权限 `0700`，文件权限 `0600`），可用 `TONGJIAGI_CONFIG_DIR` 或 `TONGJI_AGI_CONFIG_DIR` 覆盖。
+- 也可通过 `TONGJIAGI_TOKEN` 或 `TONGJI_AGI_TOKEN` 环境变量注入 Token（不要将其写入命令参数或提交到代码库）。
+- 凭证过期或服务端返回 401 后重新执行 `login`。`logout` 只删除本机凭证，不注销浏览器网站会话。
+
+## 统一入口：发现全部能力并生成
+
+```sh
+# 动态列出当前账号可见的全部类别、工作流与输入要求
+tongji-agi capabilities
+
+# 列出或搜索工作流，查看完整参数 schema
+tongji-agi workflows list
+tongji-agi workflows list --type t2v
+tongji-agi workflows list --keyword 3D
+tongji-agi workflows show native-import-25
+
+# 统一生成入口（不限制工作流类型白名单）
+tongji-agi generate \
+  --workflow native-import-25 \
+  --prompt '树木环绕的小型校园建筑，简洁的三维模型' \
+  --dry-run
+
+# 带图片输入并等待完成、自动下载结果
+tongji-agi generate \
+  --workflow i2i-hunyuan3d-21 \
+  --image ./reference.png \
+  --wait \
+  --output ./model.glb
+```
+
+`generate` 不设置工作流类型白名单：只要工作流对当前账号可见并沿用平台任务接口，即可直接调用。旧的快捷命令保留为兼容别名：
+
+- `tongji-agi video text`（`t2v`，数量上限 3）
+- `tongji-agi video image`（`i2v`，数量上限 3）
+- `tongji-agi image text`（`t2i`，数量上限 10）
+- `tongji-agi image image`（`i2i`，数量上限 10）
+- `tongji-agi music generate`（`t2a`，数量上限 1）
+
+### 常用生成选项
+
+- `--param key=value`：覆盖单个参数，可重复使用；大整数需以 JSON 字符串传入，例如 `--param 'seed="18446744073709551615"'`。
+- `--params FILE`：读取 JSON 参数对象（优先级：`default` < `--preset` < `--params` < `--param` < `--prompt`）。
+- `--image FILE` / `--input key=FILE`：上传本地图片（PNG、JPEG、WebP、GIF，单图默认上限 10 MB）；上传前会先校验所有本地图片格式与体积。
+- `--preset ID`：选用工作流 `safe_combinations` 中的已验证参数组合；锁定参数不可修改。
+- `--count N`：生成数量，默认 1。
+- `--dry-run`：仅在本地构造并校验请求，不上传图片、不报价、不提交。
+- `--quote`：上传必要参考图后仅获取报价，不提交任务。
+- `--yes`：跳过交互确认直接提交（非交互脚本必须显式传入 `--yes`）。平台按实际产出/运行用量结算时，`quote.total_points=0` **不代表免费**。
+- `--wait`：提交后持续轮询直至终态；配合 `--output FILE` 可在单任务完成后自动下载指定 `--index` 输出。
+- `--idempotency-key KEY`：自定义幂等键（16～128 位字母、数字、下划线或连字符）。
+
+## 套餐用量与任务管理
+
+```sh
+# 套餐剩余额度（默认对齐表格，--json 输出精确数值与原始时间）
+tongji-agi usage
+tongji-agi usage --json
+
+# 生成任务的并发/GPU 配额
+tongji-agi quota
+
+# 任务查询、等待、下载、取消
+tongji-agi task list --type t2v --status succeeded --page 1 --page-size 20
+tongji-agi task get 12345
+tongji-agi task details 12345
+tongji-agi task wait 12345 --interval 5 --timeout 3600
+tongji-agi task download 12345 --index 0 --output ./result.mp4
+tongji-agi task cancel 12345
+```
+
+- 下载采用临时文件原子落盘，目标文件已存在时拒绝覆盖；跨域重定向时不转发 `Authorization`，拒绝非 HTTPS 外站重定向，并拒绝意外返回的 HTML/JSON 错误页。
+- `task wait` 仅在 `succeeded` 时以退出码 `0` 返回；`failed` / `canceled` 返回退出码 `2`；其余错误返回 `1`。Ctrl+C 或超时只停止本地等待，不取消服务端任务。
+
+## 中断后的幂等恢复
+
+每次任务提交前会将原始参数、站点和账户标识写入配置目录下的 `submission-KEY.json`（`0600`），提交成功后自动删除；若网络中断导致提交结果未知则保留文件，避免更换新键造成重复计费。
+
+```sh
+# 查看当前账号下未恢复的待提交记录
+tongji-agi task pending
+
+# 复用原始参数与同一幂等键重新报价并恢复提交
+tongji-agi task retry PRINTED_IDEMPOTENCY_KEY --yes --wait
+```
+
+## 脱敏网络观察
+
+```sh
+tongji-agi login --trace ./login.trace.jsonl --observe 120
+tongji-agi generate --workflow minimax-h3-t2v --prompt '测试' --quote --trace ./quote.trace.jsonl
+```
+
+Trace 文件以 JSONL 仅记录请求方法、脱敏路径、状态码及字段类型结构，绝不记录 Authorization、Cookie、Token、查询参数值、提示词、图片或响应正文，且拒绝覆盖已存在文件。
+
+## 测试与接口文档
+
+```sh
+npm test
+```
+
+完整接口调查记录与脱敏样本见 [docs/api.md](docs/api.md) 和 [docs/verified-api.trace.jsonl](docs/verified-api.trace.jsonl)。

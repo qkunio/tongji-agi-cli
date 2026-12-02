@@ -1,0 +1,8 @@
+node_modules/
+.tongjiagi/
+.DS_Store
+*.trace.jsonl
+*.log
+.env
+.env.*
+coverage/
