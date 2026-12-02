@@ -91,6 +91,7 @@ test('dynamic schema preserves labels, semantic prompts, booleans and 64-bit see
   await assert.rejects(buildParams(textTemplate, { prompt: 'test', param: ['duration=5'] }), /允许值/);
   await assert.rejects(buildParams(textTemplate, { prompt: 'test', param: ['unknown=1'] }), /未知/);
   await assert.rejects(buildParams(imageTemplate, { prompt: 'test' }), /frame/);
+  assert.doesNotThrow(() => validateParams([{ key: 'frame', type: 'image' }], { frame: '2533592/aigc/inputs/in_123.jpg' }));
   assert.throws(() => validateParams([{ key: 'n', type: 'int' }], { n: 1.5 }), /整数/);
 });
 

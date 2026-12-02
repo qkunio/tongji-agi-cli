@@ -153,7 +153,11 @@ export class Client {
     const form = new FormData();
     form.append('image', await openAsBlob(path, { type }), basename(path));
     const result = await this.request('/aigc/inputs', { method: 'POST', body: form, timeout: 120000 });
-    if (typeof result?.path !== 'string' || !result.path.startsWith('aigc/') || result.path.includes('..')) {
+    if (
+      typeof result?.path !== 'string' ||
+      !/^(?:[^/]+\/)?aigc\//.test(result.path) ||
+      result.path.includes('..')
+    ) {
       throw new Error('图片上传响应缺少有效 path，未提交任务');
     }
     return result;

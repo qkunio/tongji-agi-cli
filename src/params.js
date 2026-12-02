@@ -76,7 +76,7 @@ export function validateParams(schema, params, files = {}) {
     }
     if (
       field.type === 'image' &&
-      (typeof value !== 'string' || !/^aigc\/(?:inputs|default-inputs)\//.test(value) || value.includes('..'))
+      (typeof value !== 'string' || !/^(?:[^/]+\/)?aigc\/(?:inputs|default-inputs)\//.test(value) || value.includes('..'))
     ) {
       throw new Error(`${field.key} 需使用上传后的站内图片路径，或通过 --image/--input 上传本地图片`);
     }
