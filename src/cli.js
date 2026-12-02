@@ -45,7 +45,7 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   tongji-agi task download ID --output ./result.mp4 [--index 0]
   tongji-agi task cancel ID
   tongji-agi task pending
-  tongji-agi task retry KEY [--yes] [--wait] [--output FILE]
+  tongji-agi task retry ID [--yes] [--wait] [--output FILE]
 
 生成选项：
   --params FILE            JSON 参数对象
@@ -59,7 +59,7 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   --wait                   提交后等待完成
   --output FILE            与 --wait 搭配，完成后自动下载输出（仅单任务）
   --index N                下载输出索引，默认 0
-  --idempotency-key KEY    显式指定幂等键；失败时用 task retry KEY 恢复
+  --request-id ID          指定请求编号，失败时用 task retry ID 恢复（兼容 --idempotency-key）
 
 通用选项：--json --trace FILE --base-url HTTPS_ORIGIN --version (-v) --help (-h)
 凭证：~/.config/tongjiagi/session.json（0600），或 TONGJIAGI_TOKEN / TONGJI_AGI_TOKEN 环境变量。
@@ -95,6 +95,7 @@ const OPTION_TYPES = {
   count: { type: 'string' },
   output: { type: 'string' },
   index: { type: 'string' },
+  'request-id': { type: 'string' },
   'idempotency-key': { type: 'string' },
   param: { type: 'string', multiple: true },
   input: { type: 'string', multiple: true },
@@ -156,7 +157,7 @@ export function quoteSummary(quote) {
 }
 
 function keyOf(key) {
-  if (!/^[\w-]{16,128}$/.test(key)) throw new Error('幂等键必须为 16～128 位字母、数字、下划线或连字符');
+  if (!/^[\w-]{16,128}$/.test(key)) throw new Error('请求编号必须为 16～128 位字母、数字、下划线或连字符');
   return key;
 }
 
@@ -180,11 +181,11 @@ export async function submitQuoted(client, payload, { yes = false, key = randomU
         { mode: 0o600, flag: 'wx' },
       );
     } catch (error) {
-      if (error.code === 'EEXIST') throw new Error(`此幂等键已有待恢复请求，请运行 task retry ${key}`);
+      if (error.code === 'EEXIST') throw new Error(`此请求编号已有待恢复任务，请运行 task retry ${key}`);
       throw error;
     }
   }
-  console.error(`幂等键：${key}`);
+  console.error(`请求编号：${key}`);
   try {
     // Never automatically retry a task POST: an interrupted response may still
     // represent a successful, billable submission.
@@ -263,7 +264,11 @@ async function runGeneration(client, opts, { alias, expectedType, maxCount, sign
     const { token, ...quote } = await client.quote(payload);
     return { ...quote, settlement_note: quoteSummary(quote) };
   }
-  const result = await submitQuoted(client, payload, { yes: opts.yes, key: opts['idempotency-key'], signal });
+  const result = await submitQuoted(client, payload, {
+    yes: opts.yes,
+    key: opts['request-id'] ?? opts['idempotency-key'],
+    signal,
+  });
   if (opts.wait) return finishWaitAndDownload(client, result, opts, signal);
   return result;
 }
@@ -391,7 +396,7 @@ export async function main(args = process.argv.slice(2)) {
         const user = await client.me();
         print({ pending: await listPendingSubmissions(origin, user.id) });
       } else if (action === 'retry') {
-        if (!id) throw new Error('请指定待恢复的幂等键 KEY；可运行 task pending 查看');
+        if (!id) throw new Error('请指定待恢复的请求编号 ID；可运行 task pending 查看');
         if (opts.output && !opts.wait) throw new Error('--output 需与 --wait 一起使用，或在提交后运行 task download');
         const pending = JSON.parse(await readFile(await pendingFile(id), 'utf8'));
         const user = await client.me();

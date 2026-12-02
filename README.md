@@ -88,7 +88,7 @@ tongji-agi generate \
 - `--quote`：上传必要参考图后仅获取报价，不提交任务。
 - `--yes`：跳过交互确认直接提交（非交互脚本必须显式传入 `--yes`）。平台按实际产出/运行用量结算时，`quote.total_points=0` **不代表免费**。
 - `--wait`：提交后持续轮询直至终态；配合 `--output FILE` 可在单任务完成后自动下载指定 `--index` 输出。
-- `--idempotency-key KEY`：自定义幂等键（16～128 位字母、数字、下划线或连字符）。
+- `--request-id ID`：自定义请求编号（16～128 位字母、数字、下划线或连字符，兼容 `--idempotency-key`）。
 
 ## 套餐用量与任务管理
 
@@ -112,16 +112,16 @@ tongji-agi task cancel 12345
 - 下载采用临时文件原子落盘，目标文件已存在时拒绝覆盖；跨域重定向时不转发 `Authorization`，拒绝非 HTTPS 外站重定向，并拒绝意外返回的 HTML/JSON 错误页。
 - `task wait` 仅在 `succeeded` 时以退出码 `0` 返回；`failed` / `canceled` 返回退出码 `2`；其余错误返回 `1`。Ctrl+C 或超时只停止本地等待，不取消服务端任务。
 
-## 中断后的幂等恢复
+## 中断后的恢复提交
 
-每次任务提交前会将原始参数、站点和账户标识写入配置目录下的 `submission-KEY.json`（`0600`），提交成功后自动删除；若网络中断导致提交结果未知则保留文件，避免更换新键造成重复计费。
+每次任务提交前会将原始参数、站点和账户标识写入配置目录下的 `submission-ID.json`（`0600`），提交成功后自动删除；若网络中断导致提交结果未知则保留文件，避免重复创建任务造成额外扣费。
 
 ```sh
 # 查看当前账号下未恢复的待提交记录
 tongji-agi task pending
 
-# 复用原始参数与同一幂等键重新报价并恢复提交
-tongji-agi task retry PRINTED_IDEMPOTENCY_KEY --yes --wait
+# 复用原始参数与同一请求编号重新报价并恢复提交
+tongji-agi task retry 请求编号 --yes --wait
 ```
 
 ## 脱敏网络观察

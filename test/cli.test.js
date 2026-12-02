@@ -432,10 +432,10 @@ test('CLI integration: auth, capabilities, generate, aliases, pending/retry, wai
     assert.equal(editPost.params.frame, 'aigc/inputs/test.png');
     assert.equal(editPost.params.description, 'rainy evening');
 
-    // Idempotent failure recovery & task pending
+    // Request ID failure recovery & task pending
     failSubmit = true;
     const key = 'test-recover-key-1234';
-    await assert.rejects(run(['video', 'text', '--workflow', 'test-text', '--prompt', 'retry-exactly', '--yes', '--idempotency-key', key]), /task retry/);
+    await assert.rejects(run(['video', 'text', '--workflow', 'test-text', '--prompt', 'retry-exactly', '--yes', '--request-id', key]), /task retry/);
     const pendingList = JSON.parse((await run(['task', 'pending'])).stdout);
     assert.equal(pendingList.pending.length, 1);
     assert.equal(pendingList.pending[0].key, key);
