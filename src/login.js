@@ -3,10 +3,10 @@ import { Client } from './client.js';
 import { saveSession, tokenExpiry } from './session.js';
 import { safePath, shape } from './trace.js';
 
-export async function tokenLogin({ origin, token, trace, signal }) {
+export async function tokenLogin({ origin, token, trace, signal, fetchImpl }) {
   const cleaned = String(token || '').trim().replace(/^Bearer\s+/i, '');
   if (!cleaned) throw new Error('Token 不能为空');
-  const client = new Client({ origin, token: cleaned, trace, signal });
+  const client = new Client({ origin, token: cleaned, trace, signal, fetchImpl });
   const user = await client.me();
   const profile = { id: user.id, username: user.username, name: user.real_name || user.name };
   const expires_at = tokenExpiry(cleaned);
@@ -26,7 +26,7 @@ export async function browserLogin({ origin, browser = 'chrome', timeout = 300, 
     }
     instance = await chromium.launch(launchOptions);
   } catch {
-    throw new Error(`无法启动 ${browser}。请安装 Google Chrome，或使用 --browser msedge / --browser chromium，或使用 --token-stdin 导入 Token。`);
+    throw new Error(`无法启动 ${browser}。请安装 Google Chrome，或使用 --browser msedge / --browser chromium；无图形界面请使用 --qr（微信/企业微信扫码）或 --token-stdin。`);
   }
   let token;
   const pending = new Set();

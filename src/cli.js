@@ -9,6 +9,7 @@ import { normalizeOrigin, readSession, logout, privateDir, listPendingSubmission
 import { createTrace } from './trace.js';
 import { buildParams, schemaOf } from './params.js';
 import { browserLogin, tokenLogin } from './login.js';
+import { qrLogin } from './qr-login.js';
 import { getUsage, formatUsage } from './usage.js';
 import { GENERATION_ALIASES, filterWorkflows, describeCapabilities } from './workflows.js';
 
@@ -16,6 +17,7 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
 
 认证与账户：
   tongji-agi login [--browser chrome|msedge|chromium] [--trace FILE] [--observe 120]
+  tongji-agi login --qr [--qr-output FILE] [--timeout 300]
   tongji-agi login --token-stdin
   tongji-agi auth status
   tongji-agi logout
@@ -72,6 +74,8 @@ const OPTION_TYPES = {
   'dry-run': { type: 'boolean' },
   quote: { type: 'boolean' },
   'token-stdin': { type: 'boolean' },
+  qr: { type: 'boolean' },
+  'qr-output': { type: 'string' },
   trace: { type: 'string' },
   browser: { type: 'string' },
   observe: { type: 'string' },
@@ -291,6 +295,16 @@ export async function main(args = process.argv.slice(2)) {
       if (opts['token-stdin']) {
         const token = await readStdin();
         print(await tokenLogin({ origin, token, trace, signal: controller.signal }));
+      } else if (opts.qr) {
+        print(
+          await qrLogin({
+            origin,
+            timeout: numberOption(opts.timeout, 300, 1, 1800),
+            qrOutput: opts['qr-output'] ? resolve(opts['qr-output']) : undefined,
+            trace,
+            signal: controller.signal,
+          }),
+        );
       } else {
         print(
           await browserLogin({

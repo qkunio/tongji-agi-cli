@@ -12,6 +12,7 @@ import { normalizeOrigin, readSession, saveSession } from '../src/session.js';
 import { createTrace, shape } from '../src/trace.js';
 import { waitForTask, quoteSummary } from '../src/cli.js';
 import { filterWorkflows, describeCapabilities } from '../src/workflows.js';
+import { qrLogin, extractIamContext } from '../src/qr-login.js';
 
 const exec = promisify(execFile);
 const schema = [
@@ -171,6 +172,126 @@ test('waiting fails correctly on unsuccessful terminal states and honors cancell
 test('runtime billing with a zero quote is never described as free', () => {
   assert.match(quoteSummary({ billing_enabled: true, custom: false, total_points: 0 }), /不代表免费/);
   assert.match(quoteSummary({ billing_enabled: true, custom: true, total_points: 3 }), /3 积分/);
+});
+
+test('headless QR login completes full SSO flow with per-origin cookie isolation and auto-refresh on timeout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tongjiagi-qr-'));
+  const prevConfig = process.env.TONGJIAGI_CONFIG_DIR;
+  process.env.TONGJIAGI_CONFIG_DIR = join(dir, 'config');
+  const seenQr = [];
+  let qrCalls = 0;
+  let pollCalls = 0;
+  let agiReceivedIamCookie = false;
+
+  const iamServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/idp/oauth2/authorize') {
+      res.writeHead(302, {
+        'set-cookie': ['SESSION=iam-session-1; Path=/idp; HttpOnly', '_idp_authn_lc_key=lc-123; Path=/idp'],
+        location: '/idp/authcenter/ActionAuthChain?entityId=SYS20260057&authnLcKey=lc-123',
+      });
+      res.end();
+      return;
+    }
+    if (url.pathname === '/idp/authcenter/ActionAuthChain' && req.method === 'GET') {
+      assert.match(req.headers.cookie || '', /SESSION=iam-session-1/);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`
+        <form method="post" id="authen12Form" action="/idp/AuthnEngine?authnLcKey=lc-123&amp;entityId=SYS20260057"></form>
+        <input id="authnLcKey" value="lc-123" />
+        <script>$("#spAuthChainCode12").val("chain-code-12");</script>
+      `);
+      return;
+    }
+    if (url.pathname === '/idp/authcenter/getWechatQrpic' && req.method === 'POST') {
+      qrCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ epsessionId: `qr-tok-${qrCalls}`, imageEqId: 'data:image/png;base64,AAAA' }));
+      return;
+    }
+    if (url.pathname === '/idp/authcenter/ActionAuthChain' && req.method === 'POST') {
+      pollCalls++;
+      assert.match(body, /spAuthChainCode=chain-code-12/);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (pollCalls === 1) {
+        res.end(JSON.stringify({ loginFailed: 'true', authnErrorTip: '微信二维码超时' }));
+      } else {
+        res.end(JSON.stringify({ loginFailed: 'false' }));
+      }
+      return;
+    }
+    if (url.pathname === '/idp/AuthnEngine' && req.method === 'POST') {
+      assert.match(body, /qrCodeToken=qr-tok-2/);
+      res.writeHead(302, { location: `${agiOrigin}/callback?code=oauth-code-1&state=st-1` });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const agiServer = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if ((req.headers.cookie || '').includes('iam-session-1')) agiReceivedIamCookie = true;
+    if (url.pathname === '/api/v1/auth/sso/discover') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { redirect_url: `${iamOrigin}/idp/oauth2/authorize` } }));
+      return;
+    }
+    if (url.pathname === '/callback') {
+      assert.equal(url.searchParams.get('code'), 'oauth-code-1');
+      res.writeHead(302, { location: '/sso/callback?token=qr-platform-jwt' });
+      res.end();
+      return;
+    }
+    if (url.pathname === '/api/v1/auth/me') {
+      assert.equal(req.headers.authorization, 'Bearer qr-platform-jwt');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { id: 42, username: '2400001', real_name: '同济用户' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise(r => iamServer.listen(0, '127.0.0.1', r)),
+    new Promise(r => agiServer.listen(0, '127.0.0.1', r)),
+  ]);
+  const iamOrigin = `http://127.0.0.1:${iamServer.address().port}`;
+  const agiOrigin = `http://127.0.0.1:${agiServer.address().port}`;
+
+  try {
+    const qrFile = join(dir, 'qr.jpg');
+    const result = await qrLogin({
+      origin: agiOrigin,
+      timeout: 30,
+      qrOutput: qrFile,
+      onQr: info => seenQr.push(info),
+    });
+    assert.equal(result.authenticated, true);
+    assert.equal(result.user.name, '同济用户');
+    assert.equal(qrCalls, 2);
+    assert.equal(pollCalls, 2);
+    assert.equal(seenQr.length, 2);
+    assert.match(seenQr[1].url, /qrCodeToken=qr-tok-2/);
+    assert.ok(seenQr[1].ascii.length > 20);
+    assert.equal((await stat(qrFile)).mode & 0o777, 0o600);
+    assert.equal(agiReceivedIamCookie, false);
+    assert.equal((await readSession(agiOrigin, join(dir, 'config'))).token, 'qr-platform-jwt');
+    assert.throws(() => extractIamContext('<html>empty</html>', 'https://iam.tongji.edu.cn/idp'), /无法从统一身份认证页面/);
+  } finally {
+    if (prevConfig === undefined) delete process.env.TONGJIAGI_CONFIG_DIR;
+    else process.env.TONGJIAGI_CONFIG_DIR = prevConfig;
+    await Promise.all([
+      new Promise(r => iamServer.close(r)),
+      new Promise(r => agiServer.close(r)),
+    ]);
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('CLI integration: auth, capabilities, generate, aliases, pending/retry, wait+output download', async () => {

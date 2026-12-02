@@ -6,7 +6,7 @@
 
 ## 安装
 
-需要 **Node.js 22** 或更新版本；浏览器登录需要 Google Chrome（也支持 `--browser msedge` 或 `--browser chromium`），无图形界面环境可使用 `--token-stdin` 或环境变量注入 Token。
+需要 **Node.js 22** 或更新版本；无图形界面/SSH 环境可直接用 `--qr` 微信/企业微信扫码登录或 `--token-stdin` 导入 Token；桌面浏览器登录需要 Google Chrome（也支持 `--browser msedge` 或 `--browser chromium`）。
 
 ```sh
 git clone https://github.com/qkunio/tongji-agi-cli.git
@@ -21,16 +21,22 @@ tongji-agi --help
 ## 登录与凭证
 
 ```sh
-# 独立浏览器登录（推荐，支持同济统一身份认证）
+# 独立浏览器登录（桌面环境）
 tongji-agi login
 tongji-agi auth status
 
-# 无头/远程服务器通过 stdin 导入已有平台 Bearer Token（避免在命令行参数暴露）
+# 纯 HTTP 微信/企业微信扫码登录（推荐无图形界面/SSH 环境，无需浏览器和密码）
+tongji-agi login --qr
+tongji-agi login --qr --qr-output ./login-qr.jpg
+
+# 通过 stdin 导入已有平台 Bearer Token（避免在命令行参数暴露）
 printf '%s' "$TOKEN" | tongji-agi login --token-stdin
 
 # 移除本机凭证
 tongji-agi logout
 ```
+
+- `login --qr` 通过纯 HTTP 对接同济统一身份认证的微信/企业微信扫码登录链，直接在终端输出二维码（也可经 `--qr-output` 导出图片），扫码确认后自动沿 OAuth 回调提取平台 Bearer Token 并经 `/auth/me` 验证保存，无需桌面环境、无需密码。
 
 - `login` 打开独立临时浏览器窗口完成同济统一身份认证，CLI 自动捕获同域平台 Bearer Token、经 `/auth/me` 校验后保存并关闭浏览器；不读取或保存统一身份认证密码，不复用日常浏览器配置。
 - 默认凭证路径为 `~/.config/tongjiagi/session.json`（目录权限 `0700`，文件权限 `0600`），可用 `TONGJIAGI_CONFIG_DIR` 或 `TONGJI_AGI_CONFIG_DIR` 覆盖。
