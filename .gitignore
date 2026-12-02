@@ -2,6 +2,7 @@ node_modules/
 .tongjiagi/
 .DS_Store
 *.trace.jsonl
+!docs/verified-api.trace.jsonl
 *.log
 .env
 .env.*
