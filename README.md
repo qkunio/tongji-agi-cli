@@ -90,6 +90,31 @@ tongji-agi generate \
 - `--wait`：提交后持续轮询直至终态；配合 `--output FILE` 可在单任务完成后自动下载指定 `--index` 输出。
 - `--request-id ID`：自定义请求编号（16～128 位字母、数字、下划线或连字符，兼容 `--idempotency-key`）。
 
+## 智能体管理与运行
+
+```sh
+# 列出当前账号下的智能体（支持状态与关键字筛选）
+tongji-agi agent list
+tongji-agi agent list --status running --keyword 科研
+tongji-agi agent list --json
+
+# 查看单个智能体的状态与运行配置摘要
+tongji-agi agent status 1910
+
+# 启动 / 停止智能体运行环境（默认等待进入终态，--no-wait 立即返回）
+tongji-agi agent start 1910
+tongji-agi agent stop 1910
+
+# 运行智能体任务（默认流式输出正文到 stdout，进度与工具日志输出到 stderr）
+tongji-agi agent run 1910 "分析工作区中的最新数据并生成总结"
+tongji-agi agent run 1910 --prompt "继续细化第 2 节" --session <会话ID>
+tongji-agi agent run 1910 --prompt "执行检查" --file data.csv --auto-start --approve allow_once
+tongji-agi agent run 1910 --prompt "后台执行" --no-wait --json
+```
+
+- `agent start` 会先检查智能体阶段：若仍为 `unlinked` / `unconfirmed`，会提示先在网页工作台完成资源关联与配置确认；若已在运行则幂等返回。
+- `agent run` 在智能体未启动时默认提示先 `agent start`，传入 `--auto-start` 可自动启动后再执行；遇到 `confirm` 权限的审批请求时，交互终端会提示选择，非交互脚本可用 `--approve allow_once|allow_always|deny` 自动答复；非 `completed` 终态返回退出码 `2`。
+
 ## 套餐用量与任务管理
 
 ```sh

@@ -19,6 +19,9 @@ export function shape(value, depth = 0) {
 export function safePath(path) {
   return path
     .replace(/\/(inputs|outputs)\/[^/]+/g, '/$1/:asset')
+    .replace(/\/agents\/\d+/g, '/agents/:id')
+    .replace(/\/sessions\/[^/]+/g, '/sessions/:id')
+    .replace(/\/approvals\/[^/]+/g, '/approvals/:id')
     .replace(/\/tasks\/\d+/g, '/tasks/:id')
     .replace(/\/my-coding-plans\/\d+/g, '/my-coding-plans/:id');
 }

@@ -84,9 +84,27 @@ CLI 的独立浏览器监听只从平台同域 API 的 Authorization 或平台�
 
 2026-10-27 真实读取与用户截图一致：积分剩余 `990.6/1000`，文本 `100%`，图片 `196/200=98%`，视频 `228/240=95%`，语音 `300/300=100%`；下次重置 `2026-11-03T11:34:43+08:00`。默认表格以北京时间显示到分钟，JSON 保留原始完整时间和精确数值。脱敏 trace 将订阅 ID 写为 `:id`。
 
+## 智能体管理与运行
+
+调查时间：2026-12-03。页面：`/agent/my` 与 `/agent/my/:id`。公开前端模块为 `/assets/agentStudio-CHXoCaW-.js`、`/assets/AgentMine-UyobQ49v.js`、`/assets/AgentStudio-DhhnijLK.js`、`/assets/StudioTaskCard-gWRqD3Tq.js`。对应 CLI 命令：`tongji-agi agent list`、`agent status`、`agent start`、`agent stop`、`agent run`。
+
+| 方法 | 路径（省略 `/api/v1`） | 含义 |
+| --- | --- | --- |
+| GET | `/agents` | 当前账号的智能体列表 |
+| GET | `/agents/:id/workbench` | 智能体工作台状态（含 `agent.phase`、配置、可用模型与 Runtime 能力） |
+| POST | `/agents/:id/enable` | 启动智能体运行环境（空请求体，前端超时 300s） |
+| POST | `/agents/:id/disable` | 停止智能体运行环境（空请求体，前端超时 300s，会中断执行中的任务） |
+| POST | `/agents/:id/tasks` | 提交智能体任务（`session_id` 为空串表示新建会话，含 `input`、`files`、`skill_ids`、`mcp_ids`、`tool_ids`） |
+| GET | `/agents/:id/tasks/:tid/events?after=:seq` | SSE 任务事件流（`status`/`thought`/`tool`/`text`/`plan`/`approval`/`artifact`/`title`，遇到 `event: end` 结束） |
+| GET | `/agents/:id/tasks/:tid` | 获取智能体任务最终状态、输出与记录 |
+| POST | `/agents/:id/tasks/:tid/approvals/:aid` | `confirm` 执行权限下提交审批选项 `{ "option_id": "..." }` |
+| POST | `/agents/:id/tasks/:tid/cancel` | 取消运行中的智能体任务 |
+
+启动前置状态机：`unlinked`（需先 `POST /agents/:id/resource-link` 关联机器资源）→ `unconfirmed`（需先 `PUT /agents/:id/config` 确认配置）→ `ready`（已停止）⇄ `starting` → `running` → `stopping` → `ready`；异常态为 `error`（可重新调 `/enable`）。任务运行中状态为 `running`/`waiting_approval`/`stopping`，终态为 `completed`/`cancelled`/`failed`/`interrupted`。
+
 ## 证据来源与边界
 
-- 网站公开前端入口：`/assets/index-DFdW0IuF.js`。
+- 网站公开前端入口：`/assets/index-DFdW0IuF.js`（2026-12-03 更新为 `/assets/index-Ce3P0ag2.js`）。
 - 视频生成页：`/assets/AigcGenerator-F73lREFk.js`。
 - 登录和回调：`/assets/Login-C_wxPUrZ.js`、`/assets/SsoCallback-cpD3PfDC.js`。
 - 真实调用的脱敏结构记录：`verified-api.trace.jsonl`；来源为 CLI 的浏览器登录监听及文生/图生视频报价验证。该文件不包含响应值、Token 或用户数据。

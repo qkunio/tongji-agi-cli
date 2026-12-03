@@ -48,13 +48,13 @@ export class Client {
     this.signal = signal;
   }
 
-  async request(path, { method = 'GET', query, body, timeout = 60000, binary = false } = {}) {
+  async request(path, { method = 'GET', query, body, headers: extraHeaders, timeout = 60000, binary = false } = {}) {
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('接口必须使用站内路径');
     let url = new URL(`/api/v1${path}`, this.origin);
     for (const [key, value] of Object.entries(query || {})) {
       if (value !== undefined) url.searchParams.set(key, value);
     }
-    const headers = { Authorization: `Bearer ${this.token}` };
+    const headers = { ...extraHeaders, Authorization: `Bearer ${this.token}` };
     const multipart = body instanceof FormData;
     if (body !== undefined && !multipart) headers['Content-Type'] = 'application/json';
     let response;
@@ -104,6 +104,14 @@ export class Client {
       await this.trace(base);
       return response;
     }
+    if (response.status === 204 || (response.ok && response.headers.get('content-length') === '0')) {
+      await this.trace({
+        ...base,
+        request_shape: multipart ? { image: 'file' } : shape(body),
+        response_shape: null,
+      });
+      return null;
+    }
     let data;
     try {
       data = await response.json();
@@ -148,6 +156,41 @@ export class Client {
   cancel(id) { return this.request(`/aigc/tasks/${taskId(id)}/cancel`, { method: 'POST' }); }
   details(id) { return this.request(`/aigc/tasks/${taskId(id)}/details`); }
 
+  agents() { return this.request('/agents'); }
+  agentWorkbench(id) { return this.request(`/agents/${agentId(id)}/workbench`); }
+  agentEnable(id, { timeout = 300000 } = {}) {
+    return this.request(`/agents/${agentId(id)}/enable`, { method: 'POST', timeout });
+  }
+  agentDisable(id, { timeout = 300000 } = {}) {
+    return this.request(`/agents/${agentId(id)}/disable`, { method: 'POST', timeout });
+  }
+  agentSessions(id) { return this.request(`/agents/${agentId(id)}/sessions`); }
+  agentTasks(id) { return this.request(`/agents/${agentId(id)}/tasks`); }
+  agentTask(id, tid) { return this.request(`/agents/${agentId(id)}/tasks/${taskId(tid)}`); }
+  agentCreateTask(id, body) {
+    return this.request(`/agents/${agentId(id)}/tasks`, { method: 'POST', body });
+  }
+  agentCancelTask(id, tid) {
+    return this.request(`/agents/${agentId(id)}/tasks/${taskId(tid)}/cancel`, { method: 'POST' });
+  }
+  agentAnswerApproval(id, tid, approvalId, optionId) {
+    if (!approvalId || !/^[\w-]{1,128}$/.test(String(approvalId))) {
+      throw new Error('审批 ID 格式无效');
+    }
+    return this.request(`/agents/${agentId(id)}/tasks/${taskId(tid)}/approvals/${encodeURIComponent(String(approvalId))}`, {
+      method: 'POST',
+      body: { option_id: optionId },
+    });
+  }
+  agentTaskEvents(id, tid, { after = 0, timeout = 300000 } = {}) {
+    return this.request(`/agents/${agentId(id)}/tasks/${taskId(tid)}/events`, {
+      query: { after: String(after) },
+      headers: { Accept: 'text/event-stream' },
+      binary: true,
+      timeout,
+    });
+  }
+
   async upload(path, maxMB = 10) {
     const { type } = await inspectImage(path, maxMB);
     const form = new FormData();
@@ -186,5 +229,10 @@ export class Client {
 
 export function taskId(value) {
   if (!/^[1-9]\d*$/.test(String(value))) throw new Error('任务 ID 必须为正整数');
+  return String(value);
+}
+
+export function agentId(value) {
+  if (!/^[1-9]\d*$/.test(String(value))) throw new Error('智能体 ID 必须为正整数');
   return String(value);
 }

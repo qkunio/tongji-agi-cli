@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Client, inspectImage, taskId } from './client.js';
+import { Client, inspectImage, taskId, agentId } from './client.js';
 import { normalizeOrigin, readSession, logout, privateDir, listPendingSubmissions } from './session.js';
 import { createTrace } from './trace.js';
 import { buildParams, schemaOf } from './params.js';
@@ -12,6 +12,15 @@ import { browserLogin, tokenLogin } from './login.js';
 import { qrLogin } from './qr-login.js';
 import { getUsage, formatUsage } from './usage.js';
 import { GENERATION_ALIASES, filterWorkflows, describeCapabilities } from './workflows.js';
+import {
+  listAgents,
+  formatAgentList,
+  formatAgentStatus,
+  startAgent,
+  stopAgent,
+  runAgent,
+  phaseInfo,
+} from './agent.js';
 
 const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js >= 22）
 
@@ -23,6 +32,14 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   tongji-agi logout
   tongji-agi quota
   tongji-agi usage [--json]
+
+智能体管理与运行：
+  tongji-agi agent list [--status running|stopped|pending|error] [--keyword TEXT] [--json]
+  tongji-agi agent status ID [--json]
+  tongji-agi agent start ID [--no-wait] [--interval 3] [--timeout 300]
+  tongji-agi agent stop ID [--no-wait] [--interval 3] [--timeout 300]
+  tongji-agi agent run ID [--prompt "指令" | "指令"] [--session SID] [--file PATH]
+             [--auto-start] [--no-wait] [--approve allow_once|allow_always|deny] [--timeout 3600]
 
 工作流发现与统一生成：
   tongji-agi capabilities
@@ -71,6 +88,8 @@ const OPTION_TYPES = {
   json: { type: 'boolean' },
   yes: { type: 'boolean' },
   wait: { type: 'boolean' },
+  'no-wait': { type: 'boolean' },
+  'auto-start': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   quote: { type: 'boolean' },
   'token-stdin': { type: 'boolean' },
@@ -97,6 +116,9 @@ const OPTION_TYPES = {
   index: { type: 'string' },
   'request-id': { type: 'string' },
   'idempotency-key': { type: 'string' },
+  session: { type: 'string' },
+  approve: { type: 'string' },
+  file: { type: 'string', multiple: true },
   param: { type: 'string', multiple: true },
   input: { type: 'string', multiple: true },
 };
@@ -370,6 +392,93 @@ export async function main(args = process.argv.slice(2)) {
       const alias = `${command} ${action}`;
       const { type, maxCount } = GENERATION_ALIASES.get(alias);
       print(await runGeneration(client, opts, { alias, expectedType: type, maxCount, signal: controller.signal }));
+    } else if (command === 'agent') {
+      if (action === 'list') {
+        const agents = await listAgents(client, { status: opts.status, keyword: opts.keyword });
+        if (opts.json) print(agents);
+        else console.log(formatAgentList(agents));
+      } else if (action === 'status' || action === 'get') {
+        const workbench = await client.agentWorkbench(agentId(id));
+        if (opts.json) print({ agent: workbench.agent, runtime: workbench.runtime });
+        else console.log(formatAgentStatus(workbench));
+      } else if (action === 'start') {
+        const result = await startAgent(client, agentId(id), {
+          wait: !opts['no-wait'],
+          interval: numberOption(opts.interval, 3, 1, 300),
+          timeout: numberOption(opts.timeout, 300, 1, 3600),
+          signal: controller.signal,
+          onProgress: agent => console.error(`智能体 ${agent.id}：${phaseInfo(agent.phase).label}（${agent.phase}）`),
+        });
+        print({
+          id: result.id,
+          name: result.name,
+          phase: result.phase,
+          already_running: result.already_running,
+        });
+      } else if (action === 'stop') {
+        const result = await stopAgent(client, agentId(id), {
+          wait: !opts['no-wait'],
+          interval: numberOption(opts.interval, 3, 1, 300),
+          timeout: numberOption(opts.timeout, 300, 1, 3600),
+          signal: controller.signal,
+          onProgress: agent => console.error(`智能体 ${agent.id}：${phaseInfo(agent.phase).label}（${agent.phase}）`),
+        });
+        print({
+          id: result.id,
+          name: result.name,
+          phase: result.phase,
+          already_stopped: result.already_stopped,
+        });
+      } else if (action === 'run') {
+        const rawPrompt = opts.prompt === '-' ? await readStdin() : (opts.prompt ?? pos.slice(3).join(' '));
+        let streamedText = false;
+        let lastEndedWithNewline = true;
+        const reportedTools = new Map();
+        const result = await runAgent(client, agentId(id), {
+          prompt: rawPrompt,
+          session: opts.session || '',
+          files: opts.file || [],
+          autoStart: Boolean(opts['auto-start']),
+          wait: !opts['no-wait'],
+          approve: opts.approve,
+          interval: numberOption(opts.interval, 3, 1, 300),
+          timeout: numberOption(opts.timeout, 3600, 1, 86400),
+          signal: controller.signal,
+          onStatus: msg => console.error(msg),
+          promptApproval: process.stdin.isTTY ? approval => promptAgentApproval(approval, controller.signal) : undefined,
+          onEvent(event) {
+            if (opts.json) return;
+            if (event.type === 'text' && event.data?.text) {
+              process.stdout.write(event.data.text);
+              streamedText = true;
+              lastEndedWithNewline = event.data.text.endsWith('\n');
+            } else if (event.type === 'tool' && event.data?.id) {
+              const prev = reportedTools.get(event.data.id);
+              const status = event.data.status || 'running';
+              if (prev !== status) {
+                reportedTools.set(event.data.id, status);
+                const label = event.data.input || event.data.title || event.data.id;
+                console.error(`[工具:${status}] ${label}`);
+              }
+            }
+          },
+        });
+        if (opts.json || opts['no-wait']) {
+          print(result);
+        } else {
+          if (!streamedText && result.output) {
+            process.stdout.write(result.output);
+            lastEndedWithNewline = result.output.endsWith('\n');
+          }
+          if (!lastEndedWithNewline) process.stdout.write('\n');
+          console.error(`会话：${result.session_id}  任务：${result.task_id}`);
+          if (result.artifacts?.length) {
+            console.error(`产出文件：${result.artifacts.map(a => a.path || a.name).join(', ')}`);
+          }
+        }
+      } else {
+        throw new Error('未知 agent 命令，请使用 --help');
+      }
     } else if (command === 'task') {
       if (action === 'list') {
         print(
@@ -422,6 +531,31 @@ export async function main(args = process.argv.slice(2)) {
     throw error;
   } finally {
     process.removeListener('SIGINT', onInterrupt);
+  }
+}
+
+async function promptAgentApproval(approval, signal) {
+  const options = Array.isArray(approval?.options) ? approval.options : [];
+  if (!options.length) return null;
+  const labels = {
+    allow_once: '同意并继续',
+    allow_always: '本会话都同意',
+    reject_once: '拒绝',
+    reject_always: '本会话都拒绝',
+  };
+  console.error(`\n[审批请求] ${approval.title || approval.id}`);
+  if (approval.detail) console.error(approval.detail);
+  options.forEach((opt, idx) => {
+    console.error(`  ${idx + 1}. ${labels[opt.kind] || opt.kind}`);
+  });
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await rl.question(`请选择 [1-${options.length}]（回车拒绝）：`, { signal });
+    const num = Number(answer.trim());
+    if (Number.isInteger(num) && num >= 1 && num <= options.length) return options[num - 1];
+    return options.find(opt => !String(opt.kind).startsWith('allow')) || options[options.length - 1];
+  } finally {
+    rl.close();
   }
 }
 

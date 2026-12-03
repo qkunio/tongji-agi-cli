@@ -1,0 +1,448 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  filterAgents,
+  formatAgentList,
+  formatAgentStatus,
+  parseAgentTask,
+  applyAgentEvent,
+  resolveApprovalOption,
+} from '../src/agent.js';
+import { safePath } from '../src/trace.js';
+
+const exec = promisify(execFile);
+
+test('filterAgents and formatAgentList sort by recency and support status/keyword filters', () => {
+  const sample = [
+    {
+      id: 101,
+      name: '旧助手',
+      description: '已停机',
+      phase: 'ready',
+      runtime_label: 'Hermes',
+      model_source: 'platform',
+      model: 'deepseek-r1',
+      spec_name: 'CPU-4C8G',
+      updated_at: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: 1910,
+      name: '数据分析助手',
+      description: '处理校园数据',
+      phase: 'running',
+      runtime_label: 'pi',
+      model_source: 'custom',
+      custom_model: 'gpt-5',
+      spec_name: 'GPU-1x',
+      updated_at: '2026-12-03T08:14:00Z',
+    },
+    {
+      id: 202,
+      name: '草稿智能体',
+      description: '',
+      phase: 'unconfirmed',
+      runtime_label: 'DeepSeek Harness',
+      model: 'deepseek-v3',
+      spec_name: '',
+      updated_at: '2026-12-02T12:00:00Z',
+    },
+  ];
+
+  const all = filterAgents(sample);
+  assert.deepEqual(all.map(a => a.id), [1910, 202, 101]);
+  assert.deepEqual(filterAgents(sample, { status: 'running' }).map(a => a.id), [1910]);
+  assert.deepEqual(filterAgents(sample, { status: 'pending' }).map(a => a.id), [202]);
+  assert.deepEqual(filterAgents(sample, { status: 'stopped' }).map(a => a.id), [101]);
+  assert.deepEqual(filterAgents(sample, { keyword: 'gpt-5' }).map(a => a.id), [1910]);
+  assert.throws(() => filterAgents(sample, { status: 'bogus' }), /不支持的状态筛选/);
+
+  const table = formatAgentList(all);
+  assert.match(table, /1910/);
+  assert.match(table, /数据分析助手/);
+  assert.match(table, /运行中/);
+  assert.match(table, /gpt-5/);
+  assert.match(table, /未选规格/);
+  assert.equal(formatAgentList([]), '当前没有匹配的智能体。');
+});
+
+test('parseAgentTask, applyAgentEvent, resolveApprovalOption, and safePath match frontend schema', () => {
+  const state = {
+    status: 'running',
+    title: '',
+    timeline: [],
+    steps: [],
+    plan: [],
+    approvals: [],
+    artifacts: [],
+    error: '',
+  };
+  applyAgentEvent(state, { seq: 1, type: 'thought', data: { text: '分析中' } });
+  applyAgentEvent(state, { seq: 2, type: 'tool', data: { id: 't1', title: 'shell', input: 'ls', status: 'running' } });
+  applyAgentEvent(state, { seq: 3, type: 'tool', data: { id: 't1', title: 'shell', input: 'ls', status: 'completed', output: 'a.txt' } });
+  applyAgentEvent(state, { seq: 4, type: 'text', data: { text: '你好，' } });
+  applyAgentEvent(state, { seq: 5, type: 'text', data: { text: '世界！' } });
+  applyAgentEvent(state, { seq: 6, type: 'artifact', data: { artifacts: [{ path: 'report.md', name: 'report.md', size: 120 }] } });
+  applyAgentEvent(state, { seq: 7, type: 'title', data: { title: '问候会话' } });
+  applyAgentEvent(state, { seq: 8, type: 'status', data: { status: 'completed' } });
+
+  assert.equal(state.steps.length, 1);
+  assert.equal(state.steps[0].status, 'completed');
+  assert.equal(state.timeline.at(-1).text, '你好，世界！');
+  assert.equal(state.artifacts[0].path, 'report.md');
+  assert.equal(state.title, '问候会话');
+
+  const parsed = parseAgentTask({
+    id: 88,
+    session_id: 'sess-1',
+    status: 'completed',
+    output: '最终结果',
+    record: JSON.stringify({ steps: [{ id: 't1', status: 'completed' }], artifacts: [{ path: 'out.csv' }] }),
+  });
+  assert.equal(parsed.output, '最终结果');
+  assert.equal(parsed.artifacts[0].path, 'out.csv');
+
+  const options = [
+    { id: 'opt-1', kind: 'allow_once' },
+    { id: 'opt-2', kind: 'allow_always' },
+    { id: 'opt-3', kind: 'reject_once' },
+  ];
+  assert.equal(resolveApprovalOption(options, 'allow').id, 'opt-1');
+  assert.equal(resolveApprovalOption(options, 'allow_always').id, 'opt-2');
+  assert.equal(resolveApprovalOption(options, 'deny').id, 'opt-3');
+  assert.throws(() => resolveApprovalOption(options, 'invalid'), /不支持的 --approve/);
+
+  assert.equal(
+    safePath('/api/v1/agents/1910/tasks/42/approvals/appr_9'),
+    '/api/v1/agents/:id/tasks/:id/approvals/:id',
+  );
+  assert.equal(safePath('/api/v1/agents/1910/sessions/sess-abc/tasks'), '/api/v1/agents/:id/sessions/:id/tasks');
+
+  const statusText = formatAgentStatus({
+    agent: {
+      id: 1910,
+      name: '测试体',
+      phase: 'running',
+      runtime_label: 'Hermes',
+      model: 'deepseek-r1',
+      spec_name: 'CPU-4C',
+      policy: 'confirm',
+      workspace_folder: 'proj',
+    },
+  });
+  assert.match(statusText, /运行中（running）/);
+  assert.match(statusText, /操作前确认/);
+  assert.match(statusText, /默认工作区 \/ proj/);
+});
+
+test('CLI integration: agent list, status, start, stop, run (SSE streaming, reconnect, approvals, auto-start, trace)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tongjiagi-agent-'));
+  const requests = [];
+  const agents = new Map([
+    [
+      1910,
+      {
+        id: 1910,
+        name: '同济科研助手',
+        description: '测试智能体',
+        phase: 'ready',
+        runtime_label: 'Hermes',
+        model_source: 'platform',
+        model: 'deepseek-r1',
+        spec_name: 'CPU-4C8G',
+        policy: 'confirm',
+        workspace_folder: '',
+        updated_at: '2026-12-03T08:14:14Z',
+      },
+    ],
+    [
+      1911,
+      {
+        id: 1911,
+        name: '未配置助手',
+        phase: 'unlinked',
+        runtime_label: 'pi',
+        model: 'deepseek-v3',
+        spec_name: '',
+        updated_at: '2026-12-02T08:00:00Z',
+      },
+    ],
+  ]);
+
+  let enablePolls = 0;
+  let disablePolls = 0;
+  let taskSeq = 100;
+  const tasks = new Map();
+  let sseAttempts = 0;
+
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const json = req.headers['content-type']?.includes('application/json') && raw.length ? JSON.parse(raw.toString()) : undefined;
+    requests.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), json });
+    assert.equal(req.headers.authorization, 'Bearer test-agent-token');
+
+    if (url.pathname === '/api/v1/agents' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: [...agents.values()] }));
+      return;
+    }
+
+    const wbMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/workbench$/);
+    if (wbMatch && req.method === 'GET') {
+      const agent = agents.get(Number(wbMatch[1]));
+      if (agent.phase === 'starting' && ++enablePolls >= 2) agent.phase = 'running';
+      if (agent.phase === 'stopping' && ++disablePolls >= 2) agent.phase = 'ready';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { agent: { ...agent }, runtime: { mcp: true, tools: true } } }));
+      return;
+    }
+
+    const enableMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/enable$/);
+    if (enableMatch && req.method === 'POST') {
+      assert.equal(raw.length, 0);
+      const agent = agents.get(Number(enableMatch[1]));
+      agent.phase = 'starting';
+      enablePolls = 0;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ code: 200, message: 'ok', data: null }));
+      return;
+    }
+
+    const disableMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/disable$/);
+    if (disableMatch && req.method === 'POST') {
+      assert.equal(raw.length, 0);
+      const agent = agents.get(Number(disableMatch[1]));
+      agent.phase = 'stopping';
+      disablePolls = 0;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ code: 200, message: 'ok', data: null }));
+      return;
+    }
+
+    const createTaskMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/tasks$/);
+    if (createTaskMatch && req.method === 'POST') {
+      const tid = ++taskSeq;
+      const sid = json.session_id || `sess-${tid}`;
+      const record = {
+        id: tid,
+        session_id: sid,
+        input: json.input,
+        files: json.files || [],
+        status: 'running',
+        output: '',
+        error: '',
+        approvedOption: null,
+        started_at: '2026-12-03T08:15:00Z',
+        finished_at: null,
+      };
+      tasks.set(tid, record);
+      sseAttempts = 0;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { id: tid, session_id: sid, status: 'running', started_at: record.started_at } }));
+      return;
+    }
+
+    const approvalMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/tasks\/(\d+)\/approvals\/([^/]+)$/);
+    if (approvalMatch && req.method === 'POST') {
+      const task = tasks.get(Number(approvalMatch[2]));
+      task.approvedOption = json.option_id;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: null }));
+      return;
+    }
+
+    const eventsMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/tasks\/(\d+)\/events$/);
+    if (eventsMatch && req.method === 'GET') {
+      const tid = Number(eventsMatch[2]);
+      const task = tasks.get(tid);
+      const after = Number(url.searchParams.get('after') || '0');
+      sseAttempts++;
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+
+      if (task.input.includes('FAIL_ME')) {
+        task.status = 'failed';
+        task.error = '工具执行失败';
+        res.write(`data: ${JSON.stringify({ seq: 1, type: 'status', data: { status: 'failed', error: '工具执行失败' } })}\n\n`);
+        res.write('event: end\ndata: {}\n\n');
+        res.end();
+        return;
+      }
+
+      if (task.input.includes('NEED_APPROVAL')) {
+        if (after === 0) {
+          res.write(`data: ${JSON.stringify({ seq: 1, type: 'status', data: { status: 'waiting_approval' } })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({
+              seq: 2,
+              type: 'approval',
+              data: {
+                id: 'appr-1',
+                title: '执行命令 rm -rf tmp',
+                status: 'pending',
+                options: [
+                  { id: 'opt-allow', kind: 'allow_once' },
+                  { id: 'opt-deny', kind: 'reject_once' },
+                ],
+              },
+            })}\n\n`,
+          );
+          // Close stream without end so client reconnects after answering approval.
+          res.end();
+          return;
+        }
+        task.status = 'completed';
+        task.output = `审批结果=${task.approvedOption}`;
+        res.write(`data: ${JSON.stringify({ seq: 3, type: 'text', data: { text: task.output } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ seq: 4, type: 'status', data: { status: 'completed' } })}\n\n`);
+        res.write('event: end\ndata: {}\n\n');
+        res.end();
+        return;
+      }
+
+      // Normal streaming with one simulated disconnect mid-stream to verify after=seq resume.
+      if (after === 0 && sseAttempts === 1) {
+        res.write(`data: ${JSON.stringify({ seq: 1, type: 'tool', data: { id: 's1', input: 'ls -la', status: 'running' } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ seq: 2, type: 'text', data: { text: '第一段，' } })}\n\n`);
+        res.end();
+        return;
+      }
+      task.status = 'completed';
+      task.output = '第一段，第二段完成。';
+      task.finished_at = '2026-12-03T08:15:05Z';
+      res.write(`data: ${JSON.stringify({ seq: 3, type: 'tool', data: { id: 's1', input: 'ls -la', status: 'completed' } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ seq: 4, type: 'text', data: { text: '第二段完成。' } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ seq: 5, type: 'artifact', data: { artifacts: [{ path: 'out.md', name: 'out.md', size: 42 }] } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ seq: 6, type: 'status', data: { status: 'completed' } })}\n\n`);
+      res.write('event: end\ndata: {}\n\n');
+      res.end();
+      return;
+    }
+
+    const getTaskMatch = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/tasks\/(\d+)$/);
+    if (getTaskMatch && req.method === 'GET') {
+      const task = tasks.get(Number(getTaskMatch[2]));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: 200,
+          data: {
+            id: task.id,
+            session_id: task.session_id,
+            input: task.input,
+            status: task.status,
+            output: task.output,
+            error: task.error,
+            record: JSON.stringify({
+              steps: [{ id: 's1', input: 'ls -la', status: 'completed' }],
+              artifacts: task.status === 'completed' && !task.input.includes('NEED_APPROVAL') ? [{ path: 'out.md', name: 'out.md', size: 42 }] : [],
+            }),
+            started_at: task.started_at,
+            finished_at: task.finished_at,
+          },
+        }),
+      );
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ code: 404 }));
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const run = args =>
+    exec(process.execPath, ['bin/tongji-agi.js', ...args, '--base-url', origin], {
+      cwd: process.cwd(),
+      env: { ...process.env, TONGJIAGI_TOKEN: 'test-agent-token', TONGJIAGI_CONFIG_DIR: join(dir, 'cfg') },
+    });
+
+  try {
+    // 1. agent list (human & json)
+    const listHuman = await run(['agent', 'list']);
+    assert.match(listHuman.stdout, /1910/);
+    assert.match(listHuman.stdout, /同济科研助手/);
+    assert.match(listHuman.stdout, /已停止/);
+    const listJson = JSON.parse((await run(['agent', 'list', '--status', 'pending', '--json'])).stdout);
+    assert.deepEqual(listJson.map(a => a.id), [1911]);
+
+    // 2. agent status
+    const statusHuman = await run(['agent', 'status', '1910']);
+    assert.match(statusHuman.stdout, /ID：1910/);
+    assert.match(statusHuman.stdout, /已停止（ready）/);
+
+    // 3. agent start rejects unlinked agent before calling /enable
+    await assert.rejects(run(['agent', 'start', '1911']), /尚未关联机器资源/);
+    assert.equal(requests.filter(r => r.path === '/api/v1/agents/1911/enable').length, 0);
+
+    // 4. agent run without --auto-start rejects stopped agent
+    await assert.rejects(run(['agent', 'run', '1910', '你好']), /agent start 1910/);
+
+    // 5. agent start polls starting -> running, and second start is idempotent
+    const started = JSON.parse((await run(['agent', 'start', '1910', '--interval', '1', '--json'])).stdout);
+    assert.equal(started.phase, 'running');
+    assert.equal(started.already_running, false);
+    const startedAgain = JSON.parse((await run(['agent', 'start', '1910', '--json'])).stdout);
+    assert.equal(startedAgain.already_running, true);
+    assert.equal(requests.filter(r => r.path === '/api/v1/agents/1910/enable').length, 1);
+
+    // 6. agent run streams text to stdout, reconnects with after=2, and redacts secrets in trace
+    const traceFile = join(dir, 'agent.trace.jsonl');
+    const runText = await run(['agent', 'run', '1910', 'PRIVATE_PROMPT_XYZ', '--file', 'data.csv', '--trace', traceFile]);
+    assert.equal(runText.stdout, '第一段，第二段完成。\n');
+    assert.match(runText.stderr, /\[工具:running\] ls -la/);
+    assert.match(runText.stderr, /产出文件：out\.md/);
+    const createReq = requests.findLast(r => r.path === '/api/v1/agents/1910/tasks' && r.method === 'POST');
+    assert.deepEqual(createReq.json.files, ['data.csv']);
+    assert.ok(requests.some(r => r.path.endsWith('/events') && r.query.after === '2'));
+    const traceContent = await readFile(traceFile, 'utf8');
+    assert.ok(!traceContent.includes('PRIVATE_PROMPT_XYZ'));
+    assert.ok(!traceContent.includes('第一段'));
+    assert.match(traceContent, /\/api\/v1\/agents\/:id\/tasks/);
+
+    // 7. agent run with --approve allow_once & --json
+    const approved = JSON.parse(
+      (await run(['agent', 'run', '1910', '--prompt', 'NEED_APPROVAL', '--session', 'sess-keep', '--approve', 'allow_once', '--json'])).stdout,
+    );
+    assert.equal(approved.session_id, 'sess-keep');
+    assert.equal(approved.output, '审批结果=opt-allow');
+
+    // 8. agent run with --no-wait returns immediately without opening SSE
+    const eventsBeforeNoWait = requests.filter(r => r.path.endsWith('/events')).length;
+    const detached = JSON.parse((await run(['agent', 'run', '1910', '--prompt', '后台任务', '--no-wait', '--json'])).stdout);
+    assert.equal(detached.status, 'running');
+    assert.equal(requests.filter(r => r.path.endsWith('/events')).length, eventsBeforeNoWait);
+
+    // 9. agent run exits with code 2 on failed task
+    await assert.rejects(
+      run(['agent', 'run', '1910', '--prompt', 'FAIL_ME']),
+      error => error.code === 2 && /工具执行失败/.test(error.stderr),
+    );
+
+    // 10. agent stop polls stopping -> ready, and second stop is idempotent
+    const stopped = JSON.parse((await run(['agent', 'stop', '1910', '--interval', '1', '--json'])).stdout);
+    assert.equal(stopped.phase, 'ready');
+    assert.equal(stopped.already_stopped, false);
+    const stoppedAgain = JSON.parse((await run(['agent', 'stop', '1910', '--json'])).stdout);
+    assert.equal(stoppedAgain.already_stopped, true);
+    assert.equal(requests.filter(r => r.path === '/api/v1/agents/1910/disable').length, 1);
+
+    // 11. agent run --auto-start starts stopped agent then executes task
+    const autoStarted = JSON.parse(
+      (await run(['agent', 'run', '1910', '--prompt', '自动启动后执行', '--auto-start', '--interval', '1', '--json'])).stdout,
+    );
+    assert.equal(autoStarted.status, 'completed');
+    assert.equal(autoStarted.output, '第一段，第二段完成。');
+    assert.equal(agents.get(1910).phase, 'running');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
