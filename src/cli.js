@@ -5,11 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, inspectImage, taskId, agentId } from './client.js';
-import { normalizeOrigin, readSession, logout, privateDir, listPendingSubmissions } from './session.js';
+import { normalizeOrigin, readSession, logout, privateDir, listPendingSubmissions, tokenExpiresWithin } from './session.js';
 import { createTrace } from './trace.js';
 import { buildParams, schemaOf } from './params.js';
 import { browserLogin, tokenLogin } from './login.js';
 import { qrLogin } from './qr-login.js';
+import { IamSessionExpiredError, silentRefresh, keepaliveSession, parseDurationSeconds } from './iam-auth.js';
 import { getUsage, formatUsage } from './usage.js';
 import { GENERATION_ALIASES, filterWorkflows, describeCapabilities } from './workflows.js';
 import {
@@ -29,6 +30,8 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   tongji-agi login --qr [--qr-output FILE] [--timeout 300]
   tongji-agi login --token-stdin
   tongji-agi auth status
+  tongji-agi auth refresh [--fallback-qr] [--qr-output FILE] [--timeout 300]
+  tongji-agi auth keepalive [--interval 45m] [--retries 3] [--fallback-qr] [--qr-output FILE]
   tongji-agi logout
   tongji-agi quota
   tongji-agi usage [--json]
@@ -79,8 +82,8 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   --request-id ID          指定请求编号，失败时用 task retry ID 恢复（兼容 --idempotency-key）
 
 通用选项：--json --trace FILE --base-url HTTPS_ORIGIN --version (-v) --help (-h)
-凭证：~/.config/tongjiagi/session.json（0600），或 TONGJIAGI_TOKEN / TONGJI_AGI_TOKEN 环境变量。
-TONGJIAGI_CONFIG_DIR / TONGJI_AGI_CONFIG_DIR 可覆盖配置目录。Token 过期后重新 login。`;
+凭证：~/.config/tongjiagi/session.json（0600，含可选 IAM 静默续签会话），或 TONGJIAGI_TOKEN / TONGJI_AGI_TOKEN 环境变量。
+TONGJIAGI_CONFIG_DIR / TONGJI_AGI_CONFIG_DIR 可覆盖配置目录。支持 auth refresh / auth keepalive 自动续签。`;
 
 const OPTION_TYPES = {
   help: { type: 'boolean', short: 'h' },
@@ -94,12 +97,15 @@ const OPTION_TYPES = {
   quote: { type: 'boolean' },
   'token-stdin': { type: 'boolean' },
   qr: { type: 'boolean' },
+  'fallback-qr': { type: 'boolean' },
   'qr-output': { type: 'string' },
   trace: { type: 'string' },
   browser: { type: 'string' },
   observe: { type: 'string' },
   timeout: { type: 'string' },
   interval: { type: 'string' },
+  retries: { type: 'string' },
+  'max-runs': { type: 'string' },
   'base-url': { type: 'string' },
   type: { type: 'string' },
   keyword: { type: 'string' },
@@ -316,6 +322,7 @@ export async function main(args = process.argv.slice(2)) {
   const controller = new AbortController();
   const onInterrupt = () => controller.abort();
   process.once('SIGINT', onInterrupt);
+  process.once('SIGTERM', onInterrupt);
   try {
     const [command, action, id] = pos;
     if (command === 'login' || (command === 'auth' && action === 'login')) {
@@ -348,12 +355,105 @@ export async function main(args = process.argv.slice(2)) {
     }
     if (command === 'logout' || (command === 'auth' && action === 'logout')) {
       await logout();
-      print({ logged_out: true, note: '已移除本机凭证；不注销浏览器中的网站会话' });
+      print({ logged_out: true, note: '已移除本机凭证与统一认证会话；不注销浏览器中的网站会话' });
+      return;
+    }
+    if (command === 'auth' && action === 'refresh') {
+      if (process.env.TONGJIAGI_TOKEN || process.env.TONGJI_AGI_TOKEN) {
+        console.error('提示：当前环境设置了 TONGJIAGI_TOKEN / TONGJI_AGI_TOKEN，静默续签仅更新本机 session.json。');
+      }
+      try {
+        print(await silentRefresh({ origin, trace, signal: controller.signal }));
+      } catch (error) {
+        if ((error instanceof IamSessionExpiredError || error.code === 'IAM_SESSION_EXPIRED') && opts['fallback-qr']) {
+          console.error('统一身份认证会话已失效，自动切回微信/企业微信扫码登录...');
+          print(
+            await qrLogin({
+              origin,
+              timeout: numberOption(opts.timeout, 300, 1, 1800),
+              qrOutput: opts['qr-output'] ? resolve(opts['qr-output']) : undefined,
+              trace,
+              signal: controller.signal,
+            }),
+          );
+          return;
+        }
+        throw error;
+      }
+      return;
+    }
+    if (command === 'auth' && action === 'keepalive') {
+      const parsedOrigin = new URL(origin);
+      const isLocal = ['127.0.0.1', 'localhost', '[::1]'].includes(parsedOrigin.hostname);
+      const intervalSec = parseDurationSeconds(opts.interval, 2700, { minSec: isLocal ? 1 : 60, maxSec: 86400 });
+      if (intervalSec > 3600) {
+        console.error('提示：实测同济 IAM 空闲超时在 62～120 分钟之间，建议将 --interval 设为 30m～45m。');
+      }
+      const retries = numberOption(opts.retries, 3, 0, 20);
+      const maxRuns = opts['max-runs'] !== undefined ? numberOption(opts['max-runs'], 1, 1, Number.MAX_SAFE_INTEGER) : Infinity;
+      const summary = await keepaliveSession({
+        origin,
+        intervalMs: intervalSec * 1000,
+        retries,
+        retryBackoffMs: isLocal ? [50, 100, 200] : [15000, 45000, 120000],
+        maxRuns,
+        fallbackQr: Boolean(opts['fallback-qr']),
+        onFallbackQr: async () => {
+          console.error('统一身份认证会话已失效，自动切回微信/企业微信扫码登录...');
+          return qrLogin({
+            origin,
+            timeout: numberOption(opts.timeout, 300, 1, 1800),
+            qrOutput: opts['qr-output'] ? resolve(opts['qr-output']) : undefined,
+            trace,
+            signal: controller.signal,
+          });
+        },
+        onRefresh: ({ run, result }) => {
+          if (opts.json) {
+            console.log(JSON.stringify({ run, at: new Date().toISOString(), ...result }));
+          } else {
+            console.error(
+              `[${new Date().toISOString()}] 静默续签成功（第 ${run} 次），新凭证有效期至 ${result.expires_at || '未知'}`,
+            );
+          }
+        },
+        onRetry: ({ attempt, retries: maxRetries, delayMs, error }) => {
+          console.error(
+            `[${new Date().toISOString()}] 续签遇到网络异常（${error.message}），${Math.max(1, Math.round(delayMs / 1000))} 秒后重试（${attempt}/${maxRetries}）...`,
+          );
+        },
+        trace,
+        signal: controller.signal,
+      });
+      if (summary.stopped && !opts.json) {
+        console.error('已停止自动保活。');
+      }
       return;
     }
 
-    const session = await readSession(origin);
-    const client = new Client({ origin, token: session.token, trace, signal: controller.signal });
+    let session = await readSession(origin);
+    const canSilentRefresh = () => !session.from_env && Boolean(session.iam?.cookies?.length);
+    const trySilentRefresh = async () => {
+      if (!canSilentRefresh()) return null;
+      try {
+        await silentRefresh({ origin, trace, signal: controller.signal });
+        session = await readSession(origin, undefined, { ignoreEnv: true });
+        console.error('平台凭证已自动静默续签。');
+        return session.token;
+      } catch {
+        return null;
+      }
+    };
+    if (canSilentRefresh() && tokenExpiresWithin(session, 300)) {
+      await trySilentRefresh();
+    }
+    const client = new Client({
+      origin,
+      token: session.token,
+      trace,
+      signal: controller.signal,
+      onUnauthorized: canSilentRefresh() ? trySilentRefresh : undefined,
+    });
 
     if (command === 'auth' && action === 'status') {
       const user = await client.me();
@@ -362,6 +462,8 @@ export async function main(args = process.argv.slice(2)) {
         origin,
         user: { id: user.id, username: user.username, name: user.real_name || user.name },
         expires_at: session.expires_at ?? null,
+        iam_session: Boolean(session.iam?.cookies?.length),
+        iam_last_refresh_at: session.iam?.last_refresh_at ?? null,
       });
     } else if (command === 'quota') {
       print(await client.quota());
@@ -531,6 +633,7 @@ export async function main(args = process.argv.slice(2)) {
     throw error;
   } finally {
     process.removeListener('SIGINT', onInterrupt);
+    process.removeListener('SIGTERM', onInterrupt);
   }
 }
 

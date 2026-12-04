@@ -10,7 +10,14 @@
 4. 网站服务端处理统一认证后，浏览器回到同域 `/sso/callback?token=...`。前端将平台 Token 存入 `sessionStorage.access_token`，然后读取 `GET /api/v1/auth/me`。
 5. 后续 API 请求使用 `Authorization: Bearer <platform-token>`，不是直接使用统一认证的密码或 Cookie。
 
-CLI 的独立浏览器监听只从平台同域 API 的 Authorization 或平台页面的 `sessionStorage.access_token` 取得凭证。只在 `/auth/me` 验证成功后保存；不要求平台允许任意 localhost OAuth 回调。未发现 Token 刷新流程。
+CLI 的 `login` / `login --qr` 仅在 `/auth/me` 验证成功后保存凭证（`0600`），不要求平台允许任意 localhost OAuth 回调，且绝不将密码、Cookie、Token 或 IAM 重定向记录入 trace。平台侧无独立 `/auth/refresh` 接口，单个 JWT 固定 24 小时（86400s）失效。
+
+### 同济 IAM 静默续签机制（2026-12-03 ～ 2026-12-04 实测验证）
+
+- **唯一核心 SSO 凭证**：扫码或浏览器登录完成 `POST /idp/AuthnEngine` 后，`iam.tongji.edu.cn` 签发会话级 Cookie `_idp_session`（`Domain=iam.tongji.edu.cn; Path=/idp`，无显式 `Max-Age`/`Expires`）及容器 Cookie `SESSION`（`Path=/idp`）。实测单独携带 `_idp_session` 即可沿 `GET /api/v1/auth/sso/discover?domain=tongji` → `GET /idp/oauth2/authorize` → `302 /idp/AuthnEngine` 直接跳过 `ActionAuthChain` 登录页，经 `/idp/profile/OAUTH2/AuthorizationCode/SSO` 与平台 `/callback` 静默换发全新的 24 小时平台 JWT；单独携带 `SESSION` 会被退回登录页。
+- **滑动空闲超时边界**：`_idp_session` 经纯空闲 32 分钟、61 分钟均存活，纯空闲 121 分钟后失效，即服务端滑动空闲超时在 **62 ～ 120 分钟**之间；`SESSION` 滑动超时在 45 ～ 60 分钟之间，且过期后由 `_idp_session` 自动重建。
+- **长时保活与不互踢验证**：每 45 分钟执行一次纯 HTTP 静默续签，连续 **34 / 34 次成功**、稳定在线 **25.68 小时**，依次跨越 2h / 3h / 4h / 6h / 8h / 12h / 跨日零点 / 24h 节点；第 32 次（`+24.17h`）时初始 JWT 已如期返回 `401 token is expired`，同一 `_idp_session` 仍继续签发有效的新 24h JWT。签发新 JWT 后旧未过期 JWT 均保持 `200 OK` 不互踢。
+- **CLI 实现**：`login --qr` 与 `login` 将 IAM 会话持久化到 `session.json`（`0600`）；`auth refresh` 与 `auth keepalive --interval 45m` 通过纯 HTTP 静默续签（IAM 失效返回退出码 `2`，可选 `--fallback-qr`）；普通命令遇到临期或 `401` 时自动静默续签一次。
 
 ## 通用生成 API
 

@@ -43,9 +43,11 @@ export async function saveSession(session, dir = configDir()) {
   }
 }
 
-export async function readSession(origin, dir = configDir()) {
-  const envToken = process.env.TONGJIAGI_TOKEN || process.env.TONGJI_AGI_TOKEN;
-  if (envToken) return { origin, token: envToken };
+export async function readSession(origin, dir = configDir(), { ignoreEnv = false } = {}) {
+  if (!ignoreEnv) {
+    const envToken = process.env.TONGJIAGI_TOKEN || process.env.TONGJI_AGI_TOKEN;
+    if (envToken) return { origin, token: envToken, from_env: true };
+  }
   try {
     const session = JSON.parse(await readFile(join(dir, 'session.json'), 'utf8'));
     if (session.origin !== origin) throw new Error('已保存会话的站点与当前站点不同，请重新 login');
@@ -68,6 +70,13 @@ export function tokenExpiry(token) {
   } catch {
     return null;
   }
+}
+
+export function tokenExpiresWithin(session, seconds = 300, nowMs = Date.now()) {
+  const iso = session?.expires_at || (session?.token ? tokenExpiry(session.token) : null);
+  if (!iso) return false;
+  const expiresMs = Date.parse(iso);
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs + seconds * 1000;
 }
 
 export async function listPendingSubmissions(origin, userId, dir = configDir()) {

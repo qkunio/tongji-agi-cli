@@ -40,15 +40,17 @@ export async function inspectImage(path, maxMB = 10) {
 }
 
 export class Client {
-  constructor({ origin, token, trace = async () => {}, fetchImpl = fetch, signal }) {
+  constructor({ origin, token, trace = async () => {}, fetchImpl = fetch, signal, onUnauthorized }) {
     this.origin = origin;
     this.token = token;
     this.trace = trace;
     this.fetch = fetchImpl;
     this.signal = signal;
+    this.onUnauthorized = onUnauthorized;
+    this._refreshPromise = null;
   }
 
-  async request(path, { method = 'GET', query, body, headers: extraHeaders, timeout = 60000, binary = false } = {}) {
+  async request(path, { method = 'GET', query, body, headers: extraHeaders, timeout = 60000, binary = false, _authRetried = false } = {}) {
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('接口必须使用站内路径');
     let url = new URL(`/api/v1${path}`, this.origin);
     for (const [key, value] of Object.entries(query || {})) {
@@ -98,6 +100,32 @@ export class Client {
     };
     if (response.status === 401) {
       await this.trace(base);
+      if (this.onUnauthorized && !_authRetried) {
+        await response.body?.cancel();
+        let nextToken = null;
+        try {
+          if (!this._refreshPromise) {
+            this._refreshPromise = Promise.resolve(this.onUnauthorized()).finally(() => {
+              this._refreshPromise = null;
+            });
+          }
+          nextToken = await this._refreshPromise;
+        } catch {
+          nextToken = null;
+        }
+        if (typeof nextToken === 'string' && nextToken) {
+          this.token = nextToken;
+          return this.request(path, {
+            method,
+            query,
+            body,
+            headers: extraHeaders,
+            timeout,
+            binary,
+            _authRetried: true,
+          });
+        }
+      }
       throw new ApiError('登录已失效，请重新运行 tongji-agi login', { status: 401 });
     }
     if (binary && response.ok) {

@@ -21,7 +21,7 @@ tongji-agi --help
 ## 登录与凭证
 
 ```sh
-# 独立浏览器登录（桌面环境）
+# 独立浏览器登录（桌面环境，自动保存 IAM 静默续签会话）
 tongji-agi login
 tongji-agi auth status
 
@@ -29,19 +29,31 @@ tongji-agi auth status
 tongji-agi login --qr
 tongji-agi login --qr --qr-output ./login-qr.jpg
 
+# 纯 HTTP 静默续签（复用已保存的同济 IAM 会话换发全新 24h JWT，无需扫码）
+tongji-agi auth refresh
+# 若 IAM 会话已失效则自动切回扫码登录
+tongji-agi auth refresh --fallback-qr
+
+# 常驻自动保活（默认每 45 分钟续签一次，保持 IAM 滑动会话与平台 JWT 持续有效）
+tongji-agi auth keepalive
+tongji-agi auth keepalive --interval 45m --retries 3 --json
+
 # 通过 stdin 导入已有平台 Bearer Token（避免在命令行参数暴露）
 printf '%s' "$TOKEN" | tongji-agi login --token-stdin
 
-# 移除本机凭证
+# 移除本机凭证与 IAM 会话
 tongji-agi logout
 ```
 
-- `login --qr` 通过纯 HTTP 对接同济统一身份认证的微信/企业微信扫码登录链，直接在终端输出二维码（也可经 `--qr-output` 导出图片），扫码确认后自动沿 OAuth 回调提取平台 Bearer Token 并经 `/auth/me` 验证保存，无需桌面环境、无需密码。
-
-- `login` 打开独立临时浏览器窗口完成同济统一身份认证，CLI 自动捕获同域平台 Bearer Token、经 `/auth/me` 校验后保存并关闭浏览器；不读取或保存统一身份认证密码，不复用日常浏览器配置。
+- `login --qr` 通过纯 HTTP 对接同济统一身份认证的微信/企业微信扫码登录链，直接在终端输出二维码（也可经 `--qr-output` 导出图片），扫码确认后自动沿 OAuth 回调提取平台 Bearer Token 并经 `/auth/me` 验证保存，同时保存同济 IAM 的 `_idp_session` 供后续免扫码静默续签，无需桌面环境、无需密码。
+- `login` 打开独立临时浏览器窗口完成同济统一身份认证，CLI 自动捕获同域平台 Bearer Token 与 IAM SSO 会话 Cookie、经 `/auth/me` 校验后保存并关闭浏览器；不读取或保存统一身份认证密码，不复用日常浏览器配置。
+- **静默续签与长期在线**：
+  - 平台 JWT 固定 24 小时过期且无 `/auth/refresh`；但同济 IAM 的 `_idp_session` 采用**滑动空闲超时**（实测在 62～120 分钟之间），每 45 分钟走一次纯 HTTP 静默 SSO 即可持续刷新 IAM 计时器并滚动换发新的 24 小时平台 JWT（实测连续 34 次 / 25.68 小时零失败，跨越 24 小时 JWT 过期边界）。
+  - 普通命令遇到凭证 5 分钟内临期或服务端返回 `401` 时，若本机存有 IAM 会话会自动静默续签并透明重试一次。
+  - 需长期挂机（如远程 Linux 服务器定时任务或智能体自动化）时，可前台/systemd 运行 `tongji-agi auth keepalive --interval 45m`，或通过 `crontab` 每 30 分钟调用一次 `tongji-agi auth refresh`（例如 `*/30 * * * * tongji-agi auth refresh >/dev/null`）；当 IAM 会话真正失效（如机器休眠超过 2 小时或 IAM 服务重启）时返回独立退出码 **`2`**（网络瞬断返回 `1`），方便外部脚本区分重试或触发扫码告警。
 - 默认凭证路径为 `~/.config/tongjiagi/session.json`（目录权限 `0700`，文件权限 `0600`），可用 `TONGJIAGI_CONFIG_DIR` 或 `TONGJI_AGI_CONFIG_DIR` 覆盖。
-- 也可通过 `TONGJIAGI_TOKEN` 或 `TONGJI_AGI_TOKEN` 环境变量注入 Token（不要将其写入命令参数或提交到代码库）。
-- 凭证过期或服务端返回 401 后重新执行 `login`。`logout` 只删除本机凭证，不注销浏览器网站会话。
+- 也可通过 `TONGJIAGI_TOKEN` 或 `TONGJI_AGI_TOKEN` 环境变量注入 Token（不要将其写入命令参数或提交到代码库；使用环境变量时不会触发文件静默续签）。
+- `logout` 只删除本机凭证与 IAM Cookie，不注销浏览器网站会话。
 
 ## 统一入口：发现全部能力并生成
 

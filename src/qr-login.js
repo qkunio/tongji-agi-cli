@@ -2,31 +2,16 @@ import { writeFile } from 'node:fs/promises';
 import jpeg from 'jpeg-js';
 import jsQR from 'jsqr';
 import QRCode from 'qrcode';
+import {
+  CookieJar,
+  buildIamSessionRecord,
+  createCallbackTokenExtractor,
+  discoverSsoRedirect,
+  fetchWithCookies,
+  followRedirects,
+  signalWithTimeout,
+} from './iam-auth.js';
 import { tokenLogin } from './login.js';
-import { safePath } from './trace.js';
-
-function createCookieJar() {
-  const store = new Map();
-  return {
-    save(url, response) {
-      const origin = new URL(url).origin;
-      const list = response.headers.getSetCookie ? response.headers.getSetCookie() : [];
-      if (!list.length) return;
-      if (!store.has(origin)) store.set(origin, new Map());
-      const jar = store.get(origin);
-      for (const entry of list) {
-        const [pair] = entry.split(';');
-        const idx = pair.indexOf('=');
-        if (idx > 0) jar.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
-      }
-    },
-    header(url) {
-      const jar = store.get(new URL(url).origin);
-      if (!jar || !jar.size) return undefined;
-      return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-    },
-  };
-}
 
 function unescapeHtmlAttr(value) {
   return value.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
@@ -70,76 +55,28 @@ export async function renderTerminalQr(text) {
   return QRCode.toString(text, { type: 'terminal', small: true });
 }
 
-function signalWithTimeout(signal, ms) {
-  const timeout = AbortSignal.timeout(Math.max(1000, ms));
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
-async function fetchWithCookies(fetchImpl, jar, url, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  const cookie = jar.header(url);
-  if (cookie) headers.cookie = cookie;
-  const response = await fetchImpl(url, { ...options, headers, redirect: 'manual' });
-  jar.save(url, response);
-  return response;
-}
-
-async function followRedirects(fetchImpl, jar, startUrl, { method = 'GET', headers = {}, body, signal, timeoutMs = 30000, stopOn }) {
-  let url = startUrl;
-  let currentMethod = method;
-  let currentBody = body;
-  let currentHeaders = { ...headers };
-  for (let hops = 0; hops < 12; hops++) {
-    const response = await fetchWithCookies(fetchImpl, jar, url, {
-      method: currentMethod,
-      headers: currentHeaders,
-      body: currentBody,
-      signal: signalWithTimeout(signal, timeoutMs),
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) throw new Error('登录重定向缺少目标地址');
-      const next = new URL(location, url).toString();
-      await response.body?.cancel();
-      if (stopOn) {
-        const matched = stopOn(next);
-        if (matched !== undefined) return { stopped: true, value: matched, url: next };
-      }
-      url = next;
-      currentMethod = 'GET';
-      currentBody = undefined;
-      delete currentHeaders['content-type'];
-      delete currentHeaders['x-requested-with'];
-      continue;
-    }
-    return { stopped: false, response, url };
-  }
-  throw new Error('登录重定向次数过多');
-}
-
 export async function qrLogin({
   origin,
   timeout = 300,
   qrOutput,
+  dir,
   trace = async () => {},
   signal,
   fetchImpl = fetch,
   onQr,
 } = {}) {
-  const jar = createCookieJar();
+  const jar = new CookieJar();
   const until = Date.now() + timeout * 1000;
 
   // 1. Discover Tongji SSO redirect URL from platform API.
-  const discoverUrl = `${origin}/api/v1/auth/sso/discover?domain=tongji`;
-  const discoverRes = await fetchWithCookies(fetchImpl, jar, discoverUrl, {
-    method: 'GET',
-    signal: signalWithTimeout(signal, 30000),
+  const redirectUrl = await discoverSsoRedirect({
+    origin,
+    jar,
+    trace,
+    source: 'qr-login',
+    signal,
+    fetchImpl,
   });
-  await trace({ source: 'qr-login', method: 'GET', path: safePath('/api/v1/auth/sso/discover'), query_keys: ['domain'], status: discoverRes.status });
-  if (!discoverRes.ok) throw new Error(`获取统一认证入口失败（HTTP ${discoverRes.status}）`);
-  const discoverJson = await discoverRes.json();
-  const redirectUrl = discoverJson?.data?.redirect_url;
-  if (typeof redirectUrl !== 'string' || !redirectUrl) throw new Error('统一认证入口响应缺少 redirect_url');
 
   // 2. Follow redirects to Tongji IAM login chain page.
   const iamLanding = await followRedirects(fetchImpl, jar, redirectUrl, { signal, timeoutMs: 30000 });
@@ -263,14 +200,7 @@ export async function qrLogin({
     spAuthChainCode: spCode12,
   });
 
-  const extractCallbackToken = nextUrl => {
-    const parsed = new URL(nextUrl);
-    if (parsed.origin === origin && parsed.pathname === '/sso/callback') {
-      const token = parsed.searchParams.get('token');
-      if (token) return token;
-    }
-    return undefined;
-  };
+  const extractCallbackToken = createCallbackTokenExtractor(origin);
 
   const finalStep = await followRedirects(fetchImpl, jar, formAction, {
     method: 'POST',
@@ -292,8 +222,13 @@ export async function qrLogin({
     throw new Error('已完成统一认证但未获取到平台回调 Token，请稍后重试或使用浏览器 login');
   }
 
-  // 5. Verify platform token via /auth/me and persist session.
-  const result = await tokenLogin({ origin, token, trace, signal, fetchImpl });
-  console.error('扫码登录成功，凭证已保存到本机（仅当前用户可读）。');
+  // 5. Verify platform token via /auth/me and persist both platform JWT and IAM SSO cookies.
+  const iam = buildIamSessionRecord(iamOrigin, jar);
+  const result = await tokenLogin({ origin, token, iam, dir, trace, signal, fetchImpl });
+  console.error(
+    iam
+      ? '扫码登录成功，平台凭证与统一认证会话已保存到本机（仅当前用户可读）。'
+      : '扫码登录成功，凭证已保存到本机（仅当前用户可读）。',
+  );
   return result;
 }
