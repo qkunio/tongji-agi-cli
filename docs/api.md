@@ -93,7 +93,7 @@ CLI 的 `login` / `login --qr` 仅在 `/auth/me` 验证成功后保存凭证（`
 
 ## 智能体管理与运行
 
-调查时间：2026-12-03。页面：`/agent/my` 与 `/agent/my/:id`。公开前端模块为 `/assets/agentStudio-CHXoCaW-.js`、`/assets/AgentMine-UyobQ49v.js`、`/assets/AgentStudio-DhhnijLK.js`、`/assets/StudioTaskCard-gWRqD3Tq.js`。对应 CLI 命令：`tongji-agi agent list`、`agent status`、`agent start`、`agent stop`、`agent run`。
+调查时间：2026-12-03。页面：`/agent/my` 与 `/agent/my/:id`。公开前端模块为 `/assets/agentStudio-CHXoCaW-.js`、`/assets/AgentMine-UyobQ49v.js`、`/assets/AgentStudio-DhhnijLK.js`、`/assets/StudioTaskCard-gWRqD3Tq.js`。对应 CLI 命令：`tongji-agi agent list`、`agent status`、`agent start`、`agent stop`、`agent keepalive`、`agent run`。
 
 | 方法 | 路径（省略 `/api/v1`） | 含义 |
 | --- | --- | --- |

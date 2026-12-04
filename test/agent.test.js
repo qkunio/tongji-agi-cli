@@ -13,7 +13,11 @@ import {
   parseAgentTask,
   applyAgentEvent,
   resolveApprovalOption,
+  probeAgentsOnce,
+  keepaliveAgents,
+  formatKeepaliveProbe,
 } from '../src/agent.js';
+import { saveSession } from '../src/session.js';
 import { safePath } from '../src/trace.js';
 
 const exec = promisify(execFile);
@@ -443,6 +447,242 @@ test('CLI integration: agent list, status, start, stop, run (SSE streaming, reco
     assert.equal(agents.get(1910).phase, 'running');
   } finally {
     await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('probeAgentsOnce and keepaliveAgents start stopped/error agents, skip pending/stopping, isolate errors, and honor 401/abort', async () => {
+  const states = new Map([
+    [10, { id: 10, name: 'Online', phase: 'running', updated_at: '2026-12-04T10:00:00Z' }],
+    [20, { id: 20, name: 'Stopped', phase: 'ready', updated_at: '2026-12-04T09:00:00Z' }],
+    [30, { id: 30, name: 'Errored', phase: 'error', updated_at: '2026-12-04T08:00:00Z' }],
+    [40, { id: 40, name: 'Draft', phase: 'unlinked', updated_at: '2026-12-04T07:00:00Z' }],
+    [50, { id: 50, name: 'Stopping', phase: 'stopping', updated_at: '2026-12-04T06:00:00Z' }],
+    [60, { id: 60, name: 'Broken', phase: 'ready', updated_at: '2026-12-04T05:00:00Z' }],
+  ]);
+  const enabledIds = [];
+  const fakeClient = {
+    async agents() {
+      return [...states.values()].map(a => ({ ...a }));
+    },
+    async agentWorkbench(id) {
+      return { agent: { ...states.get(Number(id)) } };
+    },
+    async agentEnable(id) {
+      const num = Number(id);
+      enabledIds.push(num);
+      if (num === 60) throw new Error('quota exceeded');
+      states.get(num).phase = 'running';
+      return null;
+    },
+  };
+
+  const probe = await probeAgentsOnce(fakeClient, { pollInterval: 0.01 });
+  assert.equal(probe.total, 6);
+  assert.equal(probe.running, 1);
+  assert.equal(probe.started, 2);
+  assert.equal(probe.skipped, 2);
+  assert.equal(probe.failed, 1);
+  assert.deepEqual(enabledIds.sort((a, b) => a - b), [20, 30, 60]);
+  assert.equal(probe.agents.find(a => a.id === 40).action, 'skipped_pending');
+  assert.equal(probe.agents.find(a => a.id === 50).action, 'skipped_stopping');
+  assert.equal(probe.agents.find(a => a.id === 60).action, 'failed');
+  assert.match(formatKeepaliveProbe(1, probe), /第 1 次探测：共 6 个智能体，1 运行中，2 已拉起.*2 跳过.*1 失败/);
+
+  // Explicit agentIds reports missing IDs cleanly
+  const filtered = await probeAgentsOnce(fakeClient, { agentIds: ['10', '999'] });
+  assert.equal(filtered.total, 2);
+  assert.equal(filtered.agents.find(a => a.id === 999).action, 'missing');
+
+  // keepaliveAgents retries transient 503, honors AbortSignal, and stops immediately on 401 with exitCode=2
+  let listCalls = 0;
+  const retryClient = {
+    async agents() {
+      listCalls++;
+      if (listCalls === 1) {
+        const err = new Error('transient 503');
+        err.status = 503;
+        throw err;
+      }
+      return [{ id: 10, name: 'Online', phase: 'running' }];
+    },
+  };
+  const retries = [];
+  const controller = new AbortController();
+  const kaRes = await keepaliveAgents(retryClient, {
+    intervalMs: 5000,
+    retries: 2,
+    retryBackoffMs: [10],
+    signal: controller.signal,
+    onRetry: info => retries.push(info.attempt),
+    onProbe: () => controller.abort(),
+  });
+  assert.deepEqual(retries, [1]);
+  assert.equal(kaRes.runs, 1);
+  assert.equal(kaRes.stopped, true);
+
+  const authDeadClient = {
+    async agents() {
+      const err = new Error('登录已失效');
+      err.status = 401;
+      throw err;
+    },
+  };
+  await assert.rejects(
+    keepaliveAgents(authDeadClient, { intervalMs: 10, retries: 3, retryBackoffMs: [10] }),
+    err => err.status === 401 && err.exitCode === 2,
+  );
+});
+
+test('CLI integration: agent keepalive probes every cycle, restarts stopped agents, syncs IAM refresh, and handles --once failures', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tongjiagi-agent-keepalive-'));
+  const configDir = join(dir, 'config');
+  let listCount = 0;
+  let iamRefreshCount = 0;
+  let failEnableId = null;
+
+  const agents = new Map([
+    [952, { id: 952, name: 'Hermes', phase: 'running', updated_at: '2026-12-04T12:00:00Z' }],
+    [1910, { id: 1910, name: 'Worker', phase: 'ready', updated_at: '2026-12-04T11:00:00Z' }],
+    [1911, { id: 1911, name: 'Unlinked', phase: 'unlinked', updated_at: '2026-12-04T10:00:00Z' }],
+  ]);
+
+  let agiOrigin;
+  const iamServer = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/idp/oauth2/authorize' && (req.headers.cookie || '').includes('_idp_session=ka-idp')) {
+      iamRefreshCount++;
+      res.writeHead(302, { location: `${agiOrigin}/callback?code=ka-${iamRefreshCount}` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><title>系统登录</title></html>');
+  });
+
+  const makeJwt = expOffset => {
+    const now = Math.floor(Date.now() / 1000);
+    const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+    const b = Buffer.from(JSON.stringify({ iat: now, exp: now + expOffset })).toString('base64url');
+    return `${h}.${b}.sig`;
+  };
+  let validToken = makeJwt(86400);
+
+  const agiServer = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/auth/sso/discover') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { redirect_url: `${iamOrigin}/idp/oauth2/authorize` } }));
+      return;
+    }
+    if (url.pathname === '/callback') {
+      validToken = makeJwt(86400);
+      res.writeHead(302, { location: `/sso/callback?token=${encodeURIComponent(validToken)}` });
+      res.end();
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${validToken}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 401 }));
+      return;
+    }
+    if (url.pathname === '/api/v1/auth/me') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { id: 37070, username: '2533592', real_name: '同济用户' } }));
+      return;
+    }
+    if (url.pathname === '/api/v1/agents' && req.method === 'GET') {
+      listCount++;
+      // Simulate agent 952 auto-stopping before the 2nd keepalive probe
+      if (listCount === 2) agents.get(952).phase = 'ready';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: [...agents.values()] }));
+      return;
+    }
+    const wb = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/workbench$/);
+    if (wb) {
+      const a = agents.get(Number(wb[1]));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: { agent: a } }));
+      return;
+    }
+    const en = url.pathname.match(/^\/api\/v1\/agents\/(\d+)\/enable$/);
+    if (en && req.method === 'POST') {
+      const id = Number(en[1]);
+      if (id === failEnableId) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 500, error_code: 'RUNTIME_ERR' }));
+        return;
+      }
+      agents.get(id).phase = 'running';
+      res.writeHead(200, { 'content-length': '0' });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await Promise.all([
+    new Promise(r => iamServer.listen(0, '127.0.0.1', r)),
+    new Promise(r => agiServer.listen(0, '127.0.0.1', r)),
+  ]);
+  const iamOrigin = `http://127.0.0.1:${iamServer.address().port}`;
+  agiOrigin = `http://127.0.0.1:${agiServer.address().port}`;
+  const env = { ...process.env, TONGJIAGI_TOKEN: '', TONGJI_AGI_TOKEN: '', TONGJIAGI_CONFIG_DIR: configDir };
+  const runCli = args => exec(process.execPath, ['bin/tongji-agi.js', ...args, '--base-url', agiOrigin], { cwd: process.cwd(), env });
+
+  try {
+    await saveSession(
+      {
+        origin: agiOrigin,
+        token: validToken,
+        expires_at: new Date(Date.now() + 86400_000).toISOString(),
+        iam: {
+          origin: iamOrigin,
+          saved_at: new Date(Date.now() - 3600_000).toISOString(),
+          last_refresh_at: new Date(Date.now() - 3600_000).toISOString(),
+          cookies: [{ name: '_idp_session', value: 'ka-idp', origin: iamOrigin, domain: '127.0.0.1', hostOnly: true, path: '/idp' }],
+        },
+      },
+      configDir,
+    );
+
+    // 1. Two-cycle keepalive: cycle 1 starts 1910 & refreshes IAM; cycle 2 catches stopped 952 and restarts it
+    const res = await runCli(['agent', 'keepalive', '--interval', '1s', '--auth-interval', '1s', '--max-runs', '2', '--json']);
+    const runs = res.stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0].run, 1);
+    assert.equal(runs[0].auth_refreshed, true);
+    assert.equal(runs[0].running, 1);
+    assert.equal(runs[0].started, 1);
+    assert.equal(runs[0].skipped, 1);
+    assert.equal(runs[0].agents.find(a => a.id === 1910).action, 'started');
+
+    assert.equal(runs[1].run, 2);
+    assert.equal(runs[1].running, 1);
+    assert.equal(runs[1].started, 1);
+    assert.equal(runs[1].agents.find(a => a.id === 952).action, 'started');
+    assert.ok(iamRefreshCount >= 1);
+
+    // 2. Scoped --once probe on a single agent ID
+    const onceRes = await runCli(['agent', 'keepalive', '952', '--once', '--no-auth-refresh', '--json']);
+    const onceJson = JSON.parse(onceRes.stdout);
+    assert.equal(onceJson.total, 1);
+    assert.equal(onceJson.running, 1);
+
+    // 3. --once exits with code 2 when starting a stopped agent fails
+    agents.get(1910).phase = 'ready';
+    failEnableId = 1910;
+    await assert.rejects(
+      runCli(['agent', 'keepalive', '1910', '--once', '--no-auth-refresh', '--json']),
+      err => err.code === 2 && JSON.parse(err.stdout).failed === 1,
+    );
+  } finally {
+    await Promise.all([
+      new Promise(r => iamServer.close(r)),
+      new Promise(r => agiServer.close(r)),
+    ]);
     await rm(dir, { recursive: true, force: true });
   }
 });

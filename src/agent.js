@@ -599,3 +599,268 @@ export async function runAgent(
   }
   return result;
 }
+
+export async function probeAgentsOnce(
+  client,
+  { agentIds, wait = true, pollInterval = 3, timeout = 300, signal, onAgentAction = () => {} } = {},
+) {
+  const validatedIds = agentIds?.length ? [...new Set(agentIds.map(id => agentId(id)))] : null;
+  const allAgents = await listAgents(client);
+  const targets = [];
+  const results = [];
+
+  if (validatedIds) {
+    const byId = new Map(allAgents.map(agent => [String(agent.id), agent]));
+    for (const id of validatedIds) {
+      const found = byId.get(id);
+      if (found) {
+        targets.push(found);
+      } else {
+        const entry = {
+          id: Number(id),
+          name: '',
+          before_phase: null,
+          after_phase: null,
+          action: 'missing',
+        };
+        results.push(entry);
+        onAgentAction(entry);
+      }
+    }
+  } else {
+    targets.push(...allAgents);
+  }
+
+  for (const agent of targets) {
+    if (signal?.aborted) break;
+    const before = agent.phase || 'unknown';
+    if (before === 'running') {
+      const entry = {
+        id: agent.id,
+        name: agent.name || '',
+        before_phase: before,
+        after_phase: 'running',
+        action: 'running',
+      };
+      results.push(entry);
+      onAgentAction(entry);
+      continue;
+    }
+    if (before === 'unlinked' || before === 'unconfirmed') {
+      const entry = {
+        id: agent.id,
+        name: agent.name || '',
+        before_phase: before,
+        after_phase: before,
+        action: 'skipped_pending',
+      };
+      results.push(entry);
+      onAgentAction(entry);
+      continue;
+    }
+    if (before === 'stopping') {
+      const entry = {
+        id: agent.id,
+        name: agent.name || '',
+        before_phase: before,
+        after_phase: before,
+        action: 'skipped_stopping',
+      };
+      results.push(entry);
+      onAgentAction(entry);
+      continue;
+    }
+    if (before === 'starting' && !wait) {
+      const entry = {
+        id: agent.id,
+        name: agent.name || '',
+        before_phase: before,
+        after_phase: before,
+        action: 'starting',
+      };
+      results.push(entry);
+      onAgentAction(entry);
+      continue;
+    }
+
+    try {
+      const started = await startAgent(client, agent.id, {
+        wait,
+        interval: pollInterval,
+        timeout,
+        signal,
+      });
+      const entry = {
+        id: started.id ?? agent.id,
+        name: started.name || agent.name || '',
+        before_phase: before,
+        after_phase: started.phase,
+        action: started.already_running ? 'running' : 'started',
+      };
+      results.push(entry);
+      onAgentAction(entry);
+    } catch (error) {
+      if (signal?.aborted || error.name === 'AbortError' || error.status === 401) throw error;
+      const entry = {
+        id: agent.id,
+        name: agent.name || '',
+        before_phase: before,
+        after_phase: before,
+        action: 'failed',
+        error: error.message,
+      };
+      results.push(entry);
+      onAgentAction(entry);
+    }
+  }
+
+  let running = 0;
+  let started = 0;
+  let skipped = 0;
+  let failed = 0;
+  for (const item of results) {
+    if (item.action === 'running') running++;
+    else if (item.action === 'started') started++;
+    else if (item.action === 'failed') failed++;
+    else skipped++;
+  }
+
+  return {
+    at: new Date().toISOString(),
+    total: results.length,
+    running,
+    started,
+    skipped,
+    failed,
+    agents: results,
+  };
+}
+
+export function formatKeepaliveProbe(run, result) {
+  const ts = result.at || new Date().toISOString();
+  if (!result.total) {
+    return `[${ts}] 第 ${run} 次探测：当前没有可监控的智能体`;
+  }
+  const parts = [`共 ${result.total} 个智能体`];
+  if (result.running) parts.push(`${result.running} 运行中`);
+  if (result.started) {
+    const details = result.agents
+      .filter(a => a.action === 'started')
+      .map(a => `${a.id}${a.name ? ` ${a.name}` : ''}: ${a.before_phase}→${a.after_phase}`)
+      .join(', ');
+    parts.push(`${result.started} 已拉起（${details}）`);
+  }
+  if (result.skipped) {
+    const details = result.agents
+      .filter(a => a.action !== 'running' && a.action !== 'started' && a.action !== 'failed')
+      .map(a => `${a.id}${a.name ? ` ${a.name}` : ''}: ${a.action}`)
+      .join(', ');
+    parts.push(`${result.skipped} 跳过（${details}）`);
+  }
+  if (result.failed) {
+    const details = result.agents
+      .filter(a => a.action === 'failed')
+      .map(a => `${a.id}${a.name ? ` ${a.name}` : ''}: ${a.error || '启动失败'}`)
+      .join('; ');
+    parts.push(`${result.failed} 失败（${details}）`);
+  }
+  return `[${ts}] 第 ${run} 次探测：${parts.join('，')}`;
+}
+
+export async function keepaliveAgents(
+  client,
+  {
+    agentIds,
+    intervalMs = 15 * 60 * 1000,
+    wait = true,
+    pollInterval = 3,
+    timeout = 300,
+    retries = 3,
+    retryBackoffMs = [15000, 45000, 120000],
+    maxRuns = Infinity,
+    continueOnError = maxRuns === Infinity,
+    onBeforeProbe,
+    onProbe = () => {},
+    onRetry = () => {},
+    onProbeError = () => {},
+    onAgentAction = () => {},
+    signal,
+  } = {},
+) {
+  const validatedIds = agentIds?.length ? [...new Set(agentIds.map(id => agentId(id)))] : null;
+  let runs = 0;
+  let last = null;
+
+  while (runs < maxRuns) {
+    if (signal?.aborted) break;
+    let authInfo = null;
+    if (onBeforeProbe) {
+      authInfo = await onBeforeProbe({ run: runs + 1 });
+      if (signal?.aborted) return { runs, stopped: true, last };
+    }
+
+    let attempt = 0;
+    let probeResult = null;
+    let failedError = null;
+    while (true) {
+      try {
+        probeResult = await probeAgentsOnce(client, {
+          agentIds: validatedIds,
+          wait,
+          pollInterval,
+          timeout,
+          signal,
+          onAgentAction,
+        });
+        break;
+      } catch (error) {
+        if (signal?.aborted || error.name === 'AbortError') {
+          return { runs, stopped: true, last };
+        }
+        if (error.status === 401) {
+          error.exitCode = 2;
+          throw error;
+        }
+        if (attempt >= retries) {
+          if (continueOnError) {
+            failedError = error;
+            break;
+          }
+          throw error;
+        }
+        const delayMs = retryBackoffMs[Math.min(attempt, retryBackoffMs.length - 1)] ?? 15000;
+        attempt++;
+        onRetry({ run: runs + 1, attempt, retries, delayMs, error });
+        try {
+          await sleep(delayMs, undefined, { signal });
+        } catch (sleepError) {
+          if (signal?.aborted || sleepError.name === 'AbortError') {
+            return { runs, stopped: true, last };
+          }
+          throw sleepError;
+        }
+      }
+    }
+
+    runs++;
+    if (failedError) {
+      onProbeError({ run: runs, error: failedError });
+    } else {
+      const combined = authInfo ? { ...probeResult, ...authInfo } : probeResult;
+      last = combined;
+      onProbe({ run: runs, result: combined });
+    }
+
+    if (runs >= maxRuns) break;
+    try {
+      await sleep(intervalMs, undefined, { signal });
+    } catch (error) {
+      if (signal?.aborted || error.name === 'AbortError') {
+        return { runs, stopped: true, last };
+      }
+      throw error;
+    }
+  }
+
+  return { runs, stopped: Boolean(signal?.aborted), last };
+}

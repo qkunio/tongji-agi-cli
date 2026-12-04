@@ -117,6 +117,13 @@ tongji-agi agent status 1910
 tongji-agi agent start 1910
 tongji-agi agent stop 1910
 
+# 智能体自动保活（默认每 15 分钟探测当前账号下全部智能体，停止或异常时自动拉起；每 45 分钟同步静默续签 IAM 会话）
+tongji-agi agent keepalive
+tongji-agi agent keepalive --interval 15m --auth-interval 45m
+# 仅保活指定智能体，或单次巡检（适合接入 crontab：*/15 * * * * tongji-agi agent keepalive --once）
+tongji-agi agent keepalive 952 --interval 15m
+tongji-agi agent keepalive --once --json
+
 # 运行智能体任务（默认流式输出正文到 stdout，进度与工具日志输出到 stderr）
 tongji-agi agent run 1910 "分析工作区中的最新数据并生成总结"
 tongji-agi agent run 1910 --prompt "继续细化第 2 节" --session <会话ID>
@@ -125,6 +132,7 @@ tongji-agi agent run 1910 --prompt "后台执行" --no-wait --json
 ```
 
 - `agent start` 会先检查智能体阶段：若仍为 `unlinked` / `unconfirmed`，会提示先在网页工作台完成资源关联与配置确认；若已在运行则幂等返回。
+- `agent keepalive` 默认每 **15 分钟**（`--interval 15m`）动态拉取当前账号下所有智能体（也可在后面指定一个或多个 `ID`）：对 `running` 跳过，对 `ready` / `error` 自动调用启动并等待就绪（`--no-wait` 可不等待），对 `unlinked` / `unconfirmed` / `stopping` 安全跳过且单实例异常不影响其余智能体；同时默认每 **45 分钟**（`--auth-interval 45m`，可用 `--no-auth-refresh` 关闭）自动静默续签 IAM 会话与平台 JWT，单进程即可兼顾登录保活与智能体 7×24 在线。配合 `--once` 可执行单次巡检（任一实例拉起失败返回退出码 `2`）。
 - `agent run` 在智能体未启动时默认提示先 `agent start`，传入 `--auto-start` 可自动启动后再执行；遇到 `confirm` 权限的审批请求时，交互终端会提示选择，非交互脚本可用 `--approve allow_once|allow_always|deny` 自动答复；非 `completed` 终态返回退出码 `2`。
 
 ## 套餐用量与任务管理

@@ -20,6 +20,8 @@ import {
   startAgent,
   stopAgent,
   runAgent,
+  keepaliveAgents,
+  formatKeepaliveProbe,
   phaseInfo,
 } from './agent.js';
 
@@ -41,6 +43,8 @@ const HELP = `tongji-agi — 同济大学人工智能服务平台 CLI（Node.js 
   tongji-agi agent status ID [--json]
   tongji-agi agent start ID [--no-wait] [--interval 3] [--timeout 300]
   tongji-agi agent stop ID [--no-wait] [--interval 3] [--timeout 300]
+  tongji-agi agent keepalive [ID ...] [--interval 15m] [--auth-interval 45m] [--no-auth-refresh]
+             [--no-wait] [--retries 3] [--once] [--json]
   tongji-agi agent run ID [--prompt "指令" | "指令"] [--session SID] [--file PATH]
              [--auto-start] [--no-wait] [--approve allow_once|allow_always|deny] [--timeout 3600]
 
@@ -98,12 +102,15 @@ const OPTION_TYPES = {
   'token-stdin': { type: 'boolean' },
   qr: { type: 'boolean' },
   'fallback-qr': { type: 'boolean' },
+  once: { type: 'boolean' },
+  'no-auth-refresh': { type: 'boolean' },
   'qr-output': { type: 'string' },
   trace: { type: 'string' },
   browser: { type: 'string' },
   observe: { type: 'string' },
   timeout: { type: 'string' },
   interval: { type: 'string' },
+  'auth-interval': { type: 'string' },
   retries: { type: 'string' },
   'max-runs': { type: 'string' },
   'base-url': { type: 'string' },
@@ -531,6 +538,94 @@ export async function main(args = process.argv.slice(2)) {
           phase: result.phase,
           already_stopped: result.already_stopped,
         });
+      } else if (action === 'keepalive') {
+        const targetIds = pos.slice(2);
+        const parsedOrigin = new URL(origin);
+        const isLocal = ['127.0.0.1', 'localhost', '[::1]'].includes(parsedOrigin.hostname);
+        const intervalSec = parseDurationSeconds(opts.interval, 900, { minSec: isLocal ? 1 : 60, maxSec: 86400 });
+        const authRefreshEnabled = !opts['no-auth-refresh'] && canSilentRefresh();
+        const authIntervalSec = authRefreshEnabled
+          ? parseDurationSeconds(opts['auth-interval'], 2700, { minSec: isLocal ? 1 : 60, maxSec: 86400 })
+          : 0;
+        if (authRefreshEnabled && authIntervalSec > 3600) {
+          console.error('提示：实测同济 IAM 空闲超时在 62～120 分钟之间，建议将 --auth-interval 设为 30m～45m。');
+        }
+        const retries = numberOption(opts.retries, 3, 0, 20);
+        const timeout = numberOption(opts.timeout, 300, 1, 3600);
+        const maxRuns = opts.once
+          ? 1
+          : opts['max-runs'] !== undefined
+            ? numberOption(opts['max-runs'], 1, 1, Number.MAX_SAFE_INTEGER)
+            : Infinity;
+        let lastAuthRefreshMs = Date.parse(session.iam?.last_refresh_at || session.iam?.saved_at || '') || 0;
+
+        const summary = await keepaliveAgents(client, {
+          agentIds: targetIds.length ? targetIds : undefined,
+          intervalMs: intervalSec * 1000,
+          wait: !opts['no-wait'],
+          pollInterval: isLocal ? 0.05 : 3,
+          timeout,
+          retries,
+          retryBackoffMs: isLocal ? [50, 100, 200] : [15000, 45000, 120000],
+          maxRuns,
+          signal: controller.signal,
+          onBeforeProbe: async () => {
+            if (!authRefreshEnabled) return { auth_refreshed: false };
+            if (Date.now() - lastAuthRefreshMs < authIntervalSec * 1000) {
+              return { auth_refreshed: false };
+            }
+            try {
+              const refreshed = await silentRefresh({ origin, trace, signal: controller.signal });
+              session = await readSession(origin, undefined, { ignoreEnv: true });
+              client.token = session.token;
+              lastAuthRefreshMs = Date.now();
+              if (!opts.json) {
+                console.error(
+                  `[${new Date().toISOString()}] 同步静默续签 IAM 会话成功，凭证有效期至 ${refreshed.expires_at || '未知'}`,
+                );
+              }
+              return { auth_refreshed: true, auth_expires_at: refreshed.expires_at ?? null };
+            } catch (error) {
+              if (controller.signal.aborted || error.name === 'AbortError') return { auth_refreshed: false };
+              if (error instanceof IamSessionExpiredError || error.code === 'IAM_SESSION_EXPIRED') {
+                lastAuthRefreshMs = Date.now();
+                console.error(
+                  `[${new Date().toISOString()}] 警告：统一身份认证会话已失效，当前平台凭证到期后将无法继续保活，请尽快重新运行 tongji-agi login --qr`,
+                );
+                return { auth_refreshed: false, auth_error: error.message };
+              }
+              console.error(
+                `[${new Date().toISOString()}] 警告：IAM 同步续签遇到网络异常（${error.message}），将在下次探测继续尝试`,
+              );
+              return { auth_refreshed: false, auth_error: error.message };
+            }
+          },
+          onProbe: ({ run, result }) => {
+            if (opts.json) {
+              console.log(JSON.stringify({ run, ...result }));
+            } else {
+              console.error(formatKeepaliveProbe(run, result));
+            }
+          },
+          onRetry: ({ run, attempt, retries: maxRetries, delayMs, error }) => {
+            console.error(
+              `[${new Date().toISOString()}] 第 ${run} 次探测遇到网络异常（${error.message}），${Math.max(1, Math.round(delayMs / 1000))} 秒后重试（${attempt}/${maxRetries}）...`,
+            );
+          },
+          onProbeError: ({ run, error }) => {
+            if (opts.json) {
+              console.log(JSON.stringify({ run, at: new Date().toISOString(), error: error.message }));
+            } else {
+              console.error(`[${new Date().toISOString()}] 第 ${run} 次探测失败（${error.message}），将在下个周期继续探测`);
+            }
+          },
+        });
+        if (summary.stopped && !opts.json) {
+          console.error('已停止智能体保活。');
+        }
+        if (opts.once && summary.last?.failed > 0) {
+          process.exitCode = 2;
+        }
       } else if (action === 'run') {
         const rawPrompt = opts.prompt === '-' ? await readStdin() : (opts.prompt ?? pos.slice(3).join(' '));
         let streamedText = false;
